@@ -1,0 +1,9 @@
+# This repo is developed on Windows but built on a macOS runner. Without
+# this file Git would check the sources out as CRLF on Windows and normalise
+# them differently depending on each contributor's core.autocrlf, which shows
+# up as whole-file diffs and can confuse the YAML workflow parser.
+* text=auto eol=lf
+
+# Binary-ish files that must never be touched.
+*.ipa binary
+*.png binary

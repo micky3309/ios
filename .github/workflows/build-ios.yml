@@ -1,0 +1,124 @@
+# GitHub Actions: build an unsigned .ipa on a free macOS runner.
+#
+# WHY THIS FILE LIVES AT .github/workflows/build-ios.yml
+#   GitHub only reads workflow files from that exact path. A file named
+#   build-ios.yml in the repository root is ignored by Actions, so putting it
+#   there would look right and do nothing. Commit this file at
+#   `.github/workflows/build-ios.yml` and the "Actions" tab picks it up
+#   automatically -- no other setup needed.
+#
+# WHAT IT PRODUCES
+#   An UNSIGNED .ipa (a zip containing Payload/XLinkRemote.app). It cannot be
+#   installed as-is: Sideloadly re-signs it with a free Apple ID on Windows.
+#   That split is deliberate so no Apple credentials ever touch this repo.
+#
+# COST
+#   Public repositories: free. Private repositories: macos runners bill against
+#   the account's included minutes at a 10x multiplier, so one build of this
+#   project costs roughly 10 minutes of quota (~5 min of wall time).
+
+name: Build iOS IPA
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:        # lets you press "Run workflow" in the Actions tab
+
+jobs:
+  build:
+    # macos-latest is arm64 macOS with a current Xcode. The project needs
+    # nothing newer than Xcode 15, so floating on "latest" is safe here.
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain versions
+        run: |
+          xcodebuild -version
+          swift --version
+          # Printed so a future failure can be tied to a specific Xcode release
+          # without guessing.
+
+      - name: Install XcodeGen
+        run: |
+          # XcodeGen turns project.yml into XLinkRemote.xcodeproj. Installing via
+          # Homebrew is the documented path and is preinstalled on the runner
+          # image, so this is usually a fast no-op upgrade check.
+          brew install xcodegen
+          xcodegen --version
+
+      - name: Generate Xcode project
+        run: |
+          # --spec is explicit so this works even if the working directory
+          # changes; project.yml is the single source of truth for the project.
+          xcodegen generate --spec project.yml
+          ls -la
+          # Fail loudly here rather than inside xcodebuild with a confusing
+          # "scheme not found" if generation silently produced nothing.
+          test -d XLinkRemote.xcodeproj
+
+      - name: Build (unsigned, device arch)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project XLinkRemote.xcodeproj \
+            -scheme XLinkRemote \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            DEVELOPMENT_TEAM="" \
+            SWIFT_TREAT_WARNINGS_AS_ERRORS=NO \
+            build
+
+      - name: Verify the app bundle
+        run: |
+          APP="build/Build/Products/Release-iphoneos/XLinkRemote.app"
+          test -d "$APP" || { echo "没有生成 .app，构建实际上失败了"; exit 1; }
+          ls -la "$APP"
+          # plutil parses the built Info.plist; a malformed one produces an app
+          # that installs and then immediately fails to launch, which is far
+          # harder to diagnose on a device than here.
+          plutil -lint "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$APP/Info.plist"
+          file "$APP/XLinkRemote"
+
+      - name: Package unsigned IPA
+        run: |
+          APP="build/Build/Products/Release-iphoneos/XLinkRemote.app"
+          rm -rf Payload XLinkRemote.ipa
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          # -y stores symlinks as symlinks and -r recurses; zipping without them
+          # can break frameworks. This app has none, but the flag costs nothing.
+          zip -qry XLinkRemote.ipa Payload
+          ls -lh XLinkRemote.ipa
+          unzip -l XLinkRemote.ipa | head -30
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: XLinkRemote-unsigned-ipa
+          path: XLinkRemote.ipa
+          # 30 days is plenty: a free-Apple-ID signature only lasts 7 days anyway.
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-diagnostics
+          path: |
+            build/Logs/Build/*.xcactivitylog
+          retention-days: 7
+          if-no-files-found: ignore
