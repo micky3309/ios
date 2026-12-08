@@ -349,7 +349,10 @@ final class QDSKConnection: QDSKChannel {
 
     private func handleTransportState(_ newState: NWConnection.State) {
         switch newState {
-        case .setup:
+        case .setup, .preparing:
+            // `.preparing` is the SDK 26 state between `.setup` and `.ready`
+            // (DNS/route resolution). No user-facing meaning yet; the UI is on
+            // "connecting" and the outcome arrives as `.ready` or `.failed`.
             break
 
         case .waiting(let error):
@@ -1258,7 +1261,12 @@ final class QDSKVideoDecoder {
             cursor += set.count
         }
 
-        var pointers: [UnsafePointer<UInt8>] = offsets.map { flat.advanced(by: $0) }
+        // `CMVideoFormatDescriptionCreateFromH264ParameterSets` only reads the
+        // parameter sets, so hand it immutable views of `flat`. Converting once
+        // outside the `map` keeps the per-element closure a plain pointer
+        // addition instead of a fresh `UnsafePointer` rebind on every iteration.
+        let readOnlyBase = UnsafePointer<UInt8>(flat)
+        var pointers: [UnsafePointer<UInt8>] = offsets.map { readOnlyBase.advanced(by: $0) }
 
         var description: CMVideoFormatDescription?
         let status = pointers.withUnsafeMutableBufferPointer { pointerBuffer in

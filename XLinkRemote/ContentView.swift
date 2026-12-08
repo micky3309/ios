@@ -177,6 +177,7 @@ struct ContentView: View {
             framebufferSize: framebufferSize,
             twoFingerTapIsRightClick: settings.twoFingerTapIsRightClick,
             connection: connection,
+            activeProtocol: activeProtocol,
             qdskConnection: qdskConnection)
             .ignoresSafeArea()
             .overlay(alignment: .topLeading) {
@@ -544,6 +545,14 @@ private struct FramebufferRepresentable: UIViewRepresentable {
     var framebufferSize: CGSize
     var twoFingerTapIsRightClick: Bool
     var connection: RFBConnection?
+    /// Which protocol the live session speaks.
+    ///
+    /// Needed here, not just on `ContentView`, because the input closures are
+    /// installed from this struct and must know which of the two connections to
+    /// drive. It is passed by value on every body pass, so it tracks
+    /// `ContentView.activeProtocol` without the closures having to reach back
+    /// into SwiftUI state (which they cannot: they escape onto UIKit callbacks).
+    var activeProtocol: RemoteProtocol
     /// The direct-protocol connection, or nil for a VNC session.
     ///
     /// Both are optional and exactly one is live. They are not merged behind a

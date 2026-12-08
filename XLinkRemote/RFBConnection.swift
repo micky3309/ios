@@ -294,7 +294,11 @@ final class RFBConnection {
 
     private func handleTransportState(_ newState: NWConnection.State) {
         switch newState {
-        case .setup:
+        case .setup, .preparing:
+            // `.preparing` is the SDK 26 state between `.setup` and `.ready`
+            // (DNS/route resolution in progress). Nothing to report: the UI is
+            // already showing "connecting", and failing here would race the
+            // real outcome.
             break
         case .waiting(let error):
             // "waiting" almost always means no route to the host. Reporting and
@@ -349,6 +353,12 @@ final class RFBConnection {
             return "域名解析失败（\(code)）"
         case .tls(let status):
             return "TLS 错误 \(status)（本客户端不使用 TLS）"
+        // `NWError.wifiAware` (iOS 26+, the Wi-Fi Aware / NAN peer-to-peer radio)
+        // is deliberately NOT matched here. This file deploys to iOS 17, and
+        // naming a case that is newer than the deployment target is an
+        // availability error, not a warning — it would turn a cosmetic
+        // exhaustiveness warning into a build failure. `@unknown default` below
+        // covers it, and its message is already specific enough to be actionable.
         @unknown default:
             return "网络错误：\(error.localizedDescription)"
         }
