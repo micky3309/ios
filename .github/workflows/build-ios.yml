@@ -26,9 +26,19 @@ on:
 
 jobs:
   build:
-    # macos-latest is arm64 macOS with a current Xcode. The project needs
-    # nothing newer than Xcode 15, so floating on "latest" is safe here.
-    runs-on: macos-latest
+    # macos-15-intel, NOT macos-latest.
+    #
+    # `macos-latest` resolves to an arm64 runner, and GitHub's arm64 macOS pool
+    # is capacity-constrained: three runs in a row (48057025356, 48060210573,
+    # 48063158462) were cancelled after ~15 minutes in the queue with the
+    # annotation "The job was not acquired by Runner of type hosted even after
+    # multiple attempts" -- no machine ever started, `steps` stayed empty.
+    #
+    # The Intel pool is separate and much less contended, and this project does
+    # not need arm64 hardware: ARCHS=arm64 below is a cross-compile target, so
+    # an x86_64 host produces the identical arm64 binary. macos-15-intel ships
+    # Xcode 16.x, comfortably above the Xcode 15 floor.
+    runs-on: macos-15-intel
 
     # Writing the failure log to the ci-logs branch needs more than the default
     # read-only token.
