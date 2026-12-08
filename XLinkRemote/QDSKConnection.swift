@@ -183,6 +183,41 @@ final class QDSKConnection: QDSKChannel {
     private let decodeQueue = DispatchQueue(label: "com.example.xlinkremote.qdsk.decode",
                                             qos: .userInitiated)
 
+    /// Owns AAC decode + playback. Internally serialised on its own queue, so it
+    /// is safe to call from the receive path and from `stateQueue` alike; the
+    /// only reason it is not part of `decodeQueue` is that video decode blocks
+    /// for milliseconds per frame inside
+    /// `VTDecompressionSessionWaitForAsynchronousFrames`, which would stall the
+    /// audio in 100 ms holes.
+    ///
+    /// Created eagerly and never reassigned: a connection that never receives
+    /// audio simply never starts it, and the engine only allocates on
+    /// `configure`/`enqueue`.
+    private let audioPlayer = QDSKAudioPlayer()
+
+    /// Latched when audio fails. Deliberately NOT folded into the connection
+    /// state: a decoder failure must leave the video running, so the session
+    /// stays "connected" while this records that sound is unavailable.
+    ///
+    /// Behind `stateLock` and not the state queue, because the audio player's
+    /// own queue sets it while the main thread reads it for the status line —
+    /// the same split as `_isConnected` right above, for the same reason.
+    private var _audioFailed = false
+
+    /// True once audio has failed for this session. Cleared by `connect` and by
+    /// the teardown paths.
+    var audioFailed: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _audioFailed
+    }
+
+    private func setAudioFailed(_ value: Bool) {
+        stateLock.lock()
+        _audioFailed = value
+        stateLock.unlock()
+    }
+
     // MARK: Statistics
 
     private var stats = QDSKStats()
@@ -295,6 +330,12 @@ final class QDSKConnection: QDSKChannel {
             self.streamHeight = 0
             self.setCapabilityState(.unknown)
             self.setConnected(false)
+            // A reconnect reuses the same player object, so any engine left
+            // running from the previous session has to go before the new one
+            // starts — otherwise the old engine keeps the audio device and the
+            // new session's first FT_AUDIOCFG silently plays into a dead mixer.
+            self.setAudioFailed(false)
+            self.installAudioCallbacks()
             self.stats = QDSKStats()
             self.statsWindowStart = Date()
             self.statsWindowFrames = 0
@@ -343,6 +384,10 @@ final class QDSKConnection: QDSKChannel {
             self.setCapabilityState(.unknown)
             self.report(state: .idle, log: "已断开")
         }
+        // Outside the state queue: `stop()` hops to the player's own queue and
+        // must not be waited on from here. Ordered before the idle report is not
+        // required — nothing reads the player's state to build that report.
+        stopAudio()
     }
 
     // MARK: Transport state
@@ -622,15 +667,32 @@ final class QDSKConnection: QDSKChannel {
             break
 
         case .audioConfig:
-            // The codec description, sent once. Counting it as an audio frame
-            // would put the very first "1 frame" on screen before any sound
-            // existed.
-            log("FT_AUDIOCFG：\(body.count) 字节（Stage 2，暂不播放）")
+            // The codec description, sent once before the first FT_AUDIO.
+            // Counting it as an audio frame would put the very first "1 frame"
+            // on screen before any sound existed.
+            //
+            // A parse failure is logged and dropped, NOT fatal: the stream is
+            // still perfectly playable, because every ADTS header repeats the
+            // rate and channel count and the player can start from those.
+            if let config = QDSK.parseAudioConfig(body) {
+                log("FT_AUDIOCFG：\(config.summary)")
+                audioPlayer.configure(config)
+            } else {
+                log("FT_AUDIOCFG：\(body.count) 字节，无法解析（将按 ADTS 头推断参数）")
+            }
 
         case .audio:
-            // Stage 2. Counted so the UI can show that audio *is* arriving even
-            // before there is a player for it.
+            // Counted unconditionally, before any player exists: the UI uses it
+            // to show that audio *is* arriving, which is exactly the thing to
+            // check when there is no sound.
             stats.audioFrames &+= 1
+            // The 12-byte AudioHdr is stripped here, not in the player: the
+            // player owns decoding, not framing, and a body shorter than the
+            // header is a protocol error the connection is better placed to
+            // drop silently (it can happen once when a TCP segment is lost).
+            if let frame = QDSK.parseAudioFrame(body) {
+                audioPlayer.enqueue(frame.payload)
+            }
 
         case .bye:
             let reason = String(data: body, encoding: .utf8) ?? "未知原因"
@@ -1072,9 +1134,57 @@ final class QDSKConnection: QDSKChannel {
     }
 
     private func fail(_ message: String) {
+        // Mark the session dead *before* tearing the socket down. `closeTransport`
+        // only nils `connection`; the receive loop also guards on `isClosed` and
+        // would otherwise keep re-arming itself after a fatal frame until the
+        // next `startReceiving` call noticed the nil. Today that nil happens to be
+        // enough, but the safety depended on argument order in three call sites --
+        // setting the flag makes it independent of that.
+        isClosed = true
         setConnected(false)
         report(state: .failed(message), log: nil)
         closeTransport()
+        // A failed session must not leave the audio engine holding the device.
+        // `fail` is reached from FT_BYE and from transport errors, both of which
+        // can happen while sound is playing.
+        stopAudio()
+    }
+
+    /// Tears the audio player down and forgets any latched failure.
+    ///
+    /// Exists so the three teardown paths (disconnect, transport failure,
+    /// `fail`) say the same thing. The player is a `let`, so this stops and
+    /// releases its engine rather than building a new one — the same object is
+    /// reused by the next `connect`, which is why the failure latch has to be
+    /// cleared here and not only in the player.
+    private func stopAudio() {
+        audioPlayer.stop()
+        setAudioFailed(false)
+    }
+
+    /// Wires the player's reporting back into the connection's log and status.
+    ///
+    /// Called on every `connect` rather than once in an initialiser: the closures
+    /// capture `self` weakly and are cheap, and re-installing them is how a
+    /// previous session's liveness is guaranteed to be irrelevant. Assigning the
+    /// same closures again is harmless because they hold no per-session state.
+    ///
+    /// The failure closure deliberately does nothing but log and latch. Audio is
+    /// decoration on a remote-desktop stream and `fail()` would tear down the
+    /// socket — turning "no sound" into "session over", which is strictly worse
+    /// than no sound.
+    private func installAudioCallbacks() {
+        audioPlayer.onLog = { [weak self] message in
+            self?.log(message)
+        }
+        audioPlayer.onFailure = { [weak self] message in
+            guard let self = self else { return }
+            self.setAudioFailed(true)
+            // `report(state:)` is NOT sent: the session is still healthy. The
+            // log line is the user-visible signal, and `audioFailed` lets the UI
+            // put a muted badge next to the connection if it wants one.
+            self.log("音频不可用（视频继续）：\(message)")
+        }
     }
 
     private func closeTransport() {

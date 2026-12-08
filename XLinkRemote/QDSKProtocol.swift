@@ -132,6 +132,55 @@ enum QDSK {
     static let termMinRows = 5
     static let termMaxRows = 200
 
+    // ---- FT_AUDIOCFG / FT_AUDIO -----------------------------------------
+
+    /// `AudioConfig` (`qdesk\common.h:204-211`): version(2) + codec(2) +
+    /// sampleRate(4) + channels(2) + bits(2) + bitrateKbps(4).
+    ///
+    /// The u32 sits in the middle of the u16 pairs because the struct is copied
+    /// to the wire with a plain `sizeof`, so the packed declaration order IS the
+    /// byte order. Reading the fields in a "nicer" grouping is what breaks it.
+    static let audioConfigLength = 16
+
+    /// `AudioHdr` (`qdesk\common.h:313-318`): seq(4) + timestampMs(4) +
+    /// frames(2) + rsv(2). Followed by whole ADTS frames and nothing else —
+    /// no length prefixes, no partial frames (`common.h:309-312`).
+    static let audioHeaderLength = 12
+
+    /// `kAudioCodecAacLc` (`common.h:212`). The only codec the host produces.
+    static let audioCodecAacLc: UInt16 = 1
+
+    /// The 7-byte ADTS header the host writes in `BuildAdts`
+    /// (`qdesk\p2\audio_host.cpp`): `h[1]=0xF1` sets protection_absent, so
+    /// there is no CRC field and the header is 7 bytes, not 9.
+    ///
+    /// It is measured here only so the frame walk and the copy can skip it as a
+    /// *prefix of the payload* — it is never stripped from a frame handed to the
+    /// decoder. See `QDSKAudioPlayer`: the decoder self-describes from the ADTS
+    /// header, so removing it leaves it parsing audio samples as a header.
+    static let audioADTSHeaderLength = 7
+
+    /// One AAC-LC long block, `kFrameSamples` in `audio_host.cpp`. A packet
+    /// description may leave `mVariableFramesInPacket` at 0 only because the
+    /// stream description declares this same value.
+    static let audioFrameSamples: UInt32 = 1024
+
+    /// `kAudioMaxPayload` (`common.h:320`): the host keeps one FT_AUDIO body
+    /// under this. Used as a sanity ceiling for buffer sizing only — where a
+    /// frame ends is decided by its own ADTS header, never by this number.
+    static let audioMaxPayload = 8192
+
+    /// `kMPEG4Object_AAC_LC` from `AudioToolbox/AudioFormat.h`.
+    ///
+    /// Spelled as a literal rather than the symbol because that C enum imports
+    /// as a `RawRepresentable` struct, which would not assign to
+    /// `mFormatFlags` without a `rawValue` hop this file has no other use for.
+    ///
+    /// Do NOT confuse it with the ADTS `profile` field: ADTS stores the object
+    /// type MINUS ONE, so the host writes 1 (`AdtsInfo::profile`) where the
+    /// decoder wants 2.
+    static let audioObjectTypeAACLC: UInt32 = 2
+
     static func clampCols(_ value: Int) -> Int {
         return min(max(value, termMinCols), termMaxCols)
     }
@@ -202,6 +251,52 @@ struct QDSKHelloInfo: Equatable {
     var size: CGSize {
         return CGSize(width: Int(width), height: Int(height))
     }
+}
+
+// MARK: - Audio
+
+/// `AudioConfig`, the once-per-session FT_AUDIOCFG body (`common.h:204-211`).
+///
+/// These are the *encoder's* parameters, not the host's endpoint format: WASAPI
+/// shared mode may hand the host six float32 channels at 48 kHz and the host
+/// mixes/resamples down to exactly this (`common.h:200-203`). So nothing here
+/// can be inferred from the first access unit and nothing may be hard-coded —
+/// 44.1 kHz is a real possibility (`common.h:321-324`).
+struct QDSKAudioConfig: Equatable {
+
+    let version: UInt16
+    let codec: UInt16
+    let sampleRate: UInt32
+    let channels: UInt16
+    let bits: UInt16
+    let bitrateKbps: UInt32
+
+    var codecName: String {
+        switch codec {
+        case QDSK.audioCodecAacLc: return "AAC-LC"
+        default: return "编码 \(codec)"
+        }
+    }
+
+    /// A one-line description for the log, in the same shape as the FT_HELLO
+    /// line so the two read together in a captured console.
+    var summary: String {
+        return "\(codecName) \(sampleRate)Hz \(channels)ch \(bits)bit @ \(bitrateKbps)kbps"
+    }
+}
+
+/// `AudioHdr`, the 12-byte prefix of every FT_AUDIO body (`common.h:313-318`).
+///
+/// `sequence` is monotonic per session, so a gap means lost audio and *not*
+/// corruption — worth logging differently, because the first is the network and
+/// the second is a bug.
+struct QDSKAudioHeader: Equatable {
+
+    let sequence: UInt32
+    let timestampMs: UInt32
+    /// How many ADTS frames the host says it wrote. Diagnostics only: the walk
+    /// uses each frame's own frame_length.
+    let frames: UInt16
 }
 
 // MARK: - Input events
@@ -960,6 +1055,159 @@ extension QDSK {
                              width: width,
                              height: height,
                              fps: fps)
+    }
+
+    // ---- AUDIOCFG -------------------------------------------------------
+
+    /// Parses the body of an FT_AUDIOCFG frame (header already stripped).
+    ///
+    /// Must be sixteen bytes, and the u32 sits *between* the u16 pairs because
+    /// that is the declaration order in `common.h:204-211` — the host memcpys
+    /// the struct, so a "tidier" field order here would read `0x0000BB80` as
+    /// two u16s and produce a 48 Hz stream.
+    ///
+    /// A codec other than AAC-LC is rejected here rather than at the decoder:
+    /// the host produces nothing else today, so an unknown value means a
+    /// version skew, and the caller can say so once instead of failing per frame.
+    static func parseAudioConfig(_ body: Data) -> QDSKAudioConfig? {
+        guard body.count >= audioConfigLength else { return nil }
+        var reader = QDSKReader(body)
+        guard let version = reader.u16(),
+              let codec = reader.u16(),
+              let sampleRate = reader.u32(),
+              let channels = reader.u16(),
+              let bits = reader.u16(),
+              let bitrateKbps = reader.u32() else { return nil }
+        guard codec == audioCodecAacLc else { return nil }
+        // The host mixes the endpoint format down to whatever it declares
+        // (`common.h:200-203`), so a zero here is a malformed frame, not a
+        // "pick something sensible" hint. 0 Hz would divide by zero inside
+        // AudioConverter rather than fail cleanly.
+        guard sampleRate >= 8_000, sampleRate <= 192_000 else { return nil }
+        guard channels == 1 || channels == 2 else { return nil }
+        return QDSKAudioConfig(version: version,
+                              codec: codec,
+                              sampleRate: sampleRate,
+                              channels: channels,
+                              bits: bits,
+                              bitrateKbps: bitrateKbps)
+    }
+
+    /// Parses the `AudioHdr` that prefixes every FT_AUDIO body
+    /// (`common.h:313-318`), returning it plus the payload behind it.
+    ///
+    /// `frames` is what the host *claims* to have written. It is carried through
+    /// for diagnostics only: the decoder walks the payload with the ADTS
+    /// frame_length instead, because trusting the count and walking blindly is
+    /// how a corrupt batch turns into a desynchronised parser
+    /// (`common.h:309-312`).
+    static func parseAudioFrame(_ body: Data) -> (header: QDSKAudioHeader, payload: Data)? {
+        guard body.count >= audioHeaderLength else { return nil }
+        var reader = QDSKReader(body)
+        guard let seq = reader.u32(),
+              let timestampMs = reader.u32(),
+              let frames = reader.u16(),
+              reader.u16() != nil else { return nil }
+        let payload = reader.rest()
+        guard !payload.isEmpty else { return nil }
+        return (QDSKAudioHeader(sequence: seq, timestampMs: timestampMs, frames: frames),
+                payload)
+    }
+
+    // ---- ADTS -----------------------------------------------------------
+
+    /// One ADTS header, as the decoder will read it off the front of a frame.
+    ///
+    /// Only the fields the client needs are decoded: the frame length (to walk
+    /// the payload), and rate/channels/object type (to configure a decoder when
+    /// no FT_AUDIOCFG has been seen yet).
+    struct QDSKADTSHeader: Equatable {
+        /// Length of the whole access unit, ADTS header included.
+        let frameLength: Int
+        /// Always 7 here: the host sets `protection_absent`
+        /// (`BuildAdts` writes `h[1] = 0xF1`), so there is no CRC footer.
+        let headerLength: Int
+        let sampleRate: UInt32
+        let channels: UInt16
+        /// MPEG-4 object type, i.e. the wire `profile` field PLUS one. ADTS
+        /// stores `AAC-LC` as 1; AudioToolbox wants 2.
+        let objectType: UInt32
+    }
+
+    /// Parses an ADTS header at `index`, or returns nil if there is no sync word.
+    ///
+    /// Used for two different jobs: validating a walk position (so a corrupt
+    /// batch is dropped instead of mis-split), and deriving rate/channels when
+    /// the stream started mid-session.
+    static func parseADTSHeader(_ bytes: [UInt8], at index: Int) -> QDSKADTSHeader? {
+        // 7 bytes minimum; sync is 0xFFF across the first twelve bits, and the
+        // low nibble of byte 1 also has to leave `layer == 0`.
+        guard index >= 0, index + audioADTSHeaderLength <= bytes.count else { return nil }
+        let b0 = bytes[index], b1 = bytes[index + 1]
+        guard b0 == 0xFF, (b1 & 0xF0) == 0xF0 else { return nil }
+        guard (b1 & 0x06) == 0 else { return nil }          // layer must be 00
+        let headerLength = (b1 & 0x01) == 0
+            ? audioADTSHeaderLength + 2                     // protection absent == 0
+            : audioADTSHeaderLength
+        guard index + headerLength <= bytes.count else { return nil }
+
+        let b2 = bytes[index + 2], b3 = bytes[index + 3]
+        let b4 = bytes[index + 4], b5 = bytes[index + 5]
+        // frame_length is 13 bits, split 2 / 8 / 3 across bytes 3, 4 and the top
+        // of 5. This is the field that makes the walk resynchronisable.
+        let frameLength = (Int(b3 & 0x03) << 11)
+            | (Int(b4) << 3)
+            | (Int(b5) >> 5)
+        guard frameLength >= headerLength else { return nil }
+
+        let samplingIndex = (b2 >> 2) & 0x0F
+        // 13 is reserved and 14 is "explicit rate in the frame"; neither can be
+        // resolved from the header alone, and the host writes neither.
+        guard samplingIndex <= 12 else { return nil }
+        let sampleRates: [UInt32] = [96_000, 88_200, 64_000, 48_000, 44_100, 32_000,
+                                     24_000, 22_050, 16_000, 12_000, 11_025, 8_000, 7_350]
+        let profile = (b2 >> 6) & 0x03                      // object type - 1
+        let channelConfig = ((b2 & 0x01) << 2) | ((b3 >> 6) & 0x03)
+        // 0 means "defined in the program config element", which the host never
+        // emits; treat it as unknown rather than guessing stereo.
+        guard channelConfig >= 1, channelConfig <= 2 else { return nil }
+
+        return QDSKADTSHeader(frameLength: frameLength,
+                              headerLength: headerLength,
+                              sampleRate: sampleRates[Int(samplingIndex)],
+                              channels: UInt16(channelConfig),
+                              objectType: UInt32(profile) + 1)
+    }
+
+    /// Splits one FT_AUDIO payload into whole ADTS access units, headers intact.
+    ///
+    /// The payload is a plain concatenation — no length prefixes, no partial
+    /// frames (`common.h:309-312`) — so each frame is walked by its own 13-bit
+    /// frame_length.
+    ///
+    /// On the first position with no valid sync word, the walk STOPS and the
+    /// rest of the batch is dropped. It deliberately does not scan forward byte
+    /// by byte: audio data is dense enough with `0xFFF`-looking bit patterns that
+    /// a sliding search finds false syncs inside the samples, and each false hit
+    /// becomes a "frame" the decoder renders as a click or white noise. The
+    /// protocol's own words are "it resyncs on the next 0xFFF" (`common.h:312`)
+    /// — that is the next *batch*, whose first byte is a header by construction,
+    /// not somewhere inside this one. Android does the same and discards the
+    /// whole payload (`AacDecoder.decodePayload`: "任何一个头解析不出来就丢整批").
+    static func splitADTSFrames(_ payload: Data) -> [Data] {
+        let bytes = [UInt8](payload)
+        var frames: [Data] = []
+        var index = 0
+        while index + audioADTSHeaderLength <= bytes.count {
+            guard let header = parseADTSHeader(bytes, at: index) else {
+                break                                       // drop the rest
+            }
+            let end = index + header.frameLength
+            guard end <= bytes.count else { break }         // truncated tail
+            frames.append(Data(bytes[index..<end]))
+            index = end
+        }
+        return frames
     }
 
     // ---- CTRL -----------------------------------------------------------
