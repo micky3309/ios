@@ -91,27 +91,15 @@ jobs:
           if [ "$status" -ne 0 ]; then
             echo "=== compiler errors ==="
             grep -E '(error:|warning:)' ci-logs/xcodebuild.log | head -60 || true
-            # The step summary is rendered on the public run page, so it is the
-            # one place a failure can be diagnosed without admin rights on the
-            # repository. Everything useful goes there, not only `error:` lines:
-            # a Swift failure sometimes surfaces as a linker message or a bare
-            # "Command CompileSwift failed".
-            {
-              echo "## xcodebuild failed (exit $status)"
-              echo
-              echo '### Errors'
-              echo '```'
-              grep -E 'error:' ci-logs/xcodebuild.log | head -40 || echo '(no line matched error:)'
-              echo '```'
-              echo '### Last 80 lines'
-              echo '```'
-              tail -80 ci-logs/xcodebuild.log
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
-            # Annotations cap at 50 per step; the first errors are the ones that
-            # matter, since later ones are usually downstream of them.
-            grep -E 'error:' ci-logs/xcodebuild.log | head -20 | while IFS= read -r line; do
-              echo "::error title=Swift build error::$line"
+            # Why annotations: the job log and the step summary both require an
+            # authenticated user, so neither is readable from outside. Check-run
+            # annotations are served by the public API, which makes them the only
+            # channel that actually carries a build failure to whoever is
+            # debugging it. The tail is emitted verbatim rather than grepped for
+            # "error:" because Swift sometimes fails without ever printing that
+            # token (linker failures, "Command CompileSwift failed").
+            tail -40 ci-logs/xcodebuild.log | while IFS= read -r line; do
+              [ -n "$line" ] && echo "::error title=build::$line"
             done
             exit "$status"
           fi
