@@ -90,6 +90,15 @@ final class QDSKPowerSession: ObservableObject {
 
     init(channel: QDSKChannel) {
         self.channel = channel
+        // Subscribed, not pushed: the transport is deliberately unaware of the
+        // panels. `[weak self]` because the channel lives as long as the
+        // connection, while this session dies with the sheet.
+        channel.setControlHandler { [weak self] message in
+            guard let self = self else { return }
+            DispatchQueue.main.async {
+                self.receive(message)
+            }
+        }
     }
 
     deinit {

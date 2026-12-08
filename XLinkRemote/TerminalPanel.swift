@@ -299,6 +299,15 @@ final class QDSKTerminalSession: ObservableObject {
 
     init(channel: QDSKChannel) {
         self.channel = channel
+        // Subscribed, not pushed: the transport has no idea this object exists.
+        // `[weak self]` because the channel is owned by `ContentView` and
+        // outlives the sheet.
+        channel.setTermHandler { [weak self] frame in
+            guard let self = self else { return }
+            DispatchQueue.main.async {
+                self.receive(frame)
+            }
+        }
     }
 
     deinit {

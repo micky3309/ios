@@ -167,6 +167,19 @@ final class QDSKFileSession: ObservableObject {
 
     init(channel: QDSKChannel) {
         self.channel = channel
+        // Subscribe rather than being pushed to by name: the transport knows
+        // nothing about `ObservableObject`s, and this object is the one that has
+        // to hop to the main actor before touching published state.
+        //
+        // `[weak self]` because the channel outlives this session (it is owned
+        // by `ContentView`), so a strong capture would keep every closed panel
+        // alive for the rest of the connection.
+        channel.setFileHandler { [weak self] frame in
+            guard let self = self else { return }
+            DispatchQueue.main.async {
+                self.receive(frame)
+            }
+        }
     }
 
     deinit {

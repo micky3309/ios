@@ -1,0 +1,1322 @@
+//
+//  QDSKConnection.swift
+//  XLinkRemote
+//
+//  Native QDSK transport: TCP, the client-hello handshake, capability
+//  negotiation, and the inbound frame pump.
+//
+//  ======================== WHERE THIS SITS ================================
+//  `RFBConnection` speaks VNC to `qdesk-rfb.exe:47895`. This one speaks the
+//  same protocol the Android app speaks to `qdesk.exe:47891`. They are separate
+//  classes on purpose: the two protocols agree on nothing, and folding them
+//  together would put two state machines in one object.
+//
+//  The host needs NO change to accept this client. `HostSocket::AcceptClassified`
+//  reads the first byte of a new connection: a leading 'R' (or 1500 ms of
+//  silence) means VNC, anything else is QDSK. Our hello starts with the 'QDSK'
+//  magic, whose low byte is 0x4B ('K'), so the QDSK branch is taken
+//  automatically. The one thing that must never happen is connecting and then
+//  sitting silent — that is exactly how a VNC client is detected.
+//
+//  ======================== HANDSHAKE ORDER ================================
+//  Verified against qdesk/session.cpp and the working Android client, not
+//  inferred:
+//
+//    1. We connect, then IMMEDIATELY send FT_CLIENTHELLO. Nothing is awaited.
+//    2. The host validates magic2, version and the session code. On success it
+//       sends FT_ACK, then FT_HELLO, then video. On failure it sends FT_BYE
+//       with a reason and closes.
+//    3. ONLY after FT_ACK may we send FT_CAPS. The host ignores a caps frame
+//       from an unauthenticated peer (session.cpp: an `!authed_` early return),
+//       so sending it up front would be silently dropped and every panel would
+//       then report "not granted" against a host that would have granted
+//       everything.
+//    4. FT_SECHELLO is deliberately NOT sent. The secure channel needs an
+//       ECDH exchange whose client half does not exist in this target yet, and
+//       a host that never receives it simply stays in the clear — which is the
+//       old-host path the protocol already supports. Sending a half-built
+//       handshake would be worse than not having one: the host switches its
+//       output to sealed the moment the exchange starts, and a client that
+//       cannot finish it has bricked its own session.
+//
+//  ======================== CONCURRENCY MODEL ==============================
+//  The same shape as `RFBConnection`, for the same reason: one serial queue
+//  owns every piece of connection state, `NWConnection` is started on it, and
+//  its callbacks re-enter through `stateQueue.async`. No locks around the
+//  buffer, no async/await, and nothing in here is `@MainActor`. Callbacks to
+//  the UI hop to the main queue at the edge.
+//
+//  Receive is event-driven: chunks append to `rxBuffer`, `pump()` consumes as
+//  many complete frames as it can, and a partial frame leaves the buffer
+//  untouched until the rest arrives.
+//
+
+import Foundation
+import Network
+import CoreGraphics
+import VideoToolbox
+
+// MARK: - Connection state
+
+/// Mirrors `RFBConnectionState` so `ContentView` can treat both alike.
+enum QDSKConnectionState: Equatable {
+    case idle
+    case connecting
+    case handshaking(String)
+    case connected
+    case failed(String)
+
+    var label: String {
+        switch self {
+        case .idle: return "未连接"
+        case .connecting: return "正在连接…"
+        case .handshaking(let what): return "握手：\(what)"
+        case .connected: return "已连接"
+        case .failed(let message): return "失败：\(message)"
+        }
+    }
+}
+
+// MARK: - Statistics
+
+/// The subset of `RFBStats` the QDSK path can actually fill.
+///
+/// Latency and encoding are VNC concepts (request/update round trips); there is
+/// no equivalent here, so they are reported as zero and the UI hides them
+/// rather than showing a fake number.
+struct QDSKStats: Equatable {
+    var framesPerSecond: Double = 0
+    var megabitsPerSecond: Double = 0
+    var framesReceived: UInt64 = 0
+    var bytesReceived: UInt64 = 0
+    var keyframesReceived: UInt64 = 0
+    var droppedFrames: UInt64 = 0
+    var audioFrames: UInt64 = 0
+    /// The stream's pixel size, from the last FT_HELLO.
+    ///
+    /// Carried here rather than read off the connection so the stats snapshot
+    /// stays a value: `asRFBStats` is called from the stats panel, and reaching
+    /// back into the live connection for two integers would need its lock.
+    var framebufferWidth: Int = 0
+    var framebufferHeight: Int = 0
+
+    /// The same numbers in the vocabulary `SettingsPanel` already renders.
+    ///
+    /// The two latency fields stay zero on purpose — the QDSK wire has no
+    /// request/update round trip to time, and `SettingsPanel` hides a zero
+    /// rather than printing `0.0 ms`, which would read as "instant".
+    var asRFBStats: RFBStats {
+        var converted = RFBStats()
+        converted.framesPerSecond = framesPerSecond
+        converted.kilobitsPerSecond = megabitsPerSecond * 1000.0
+        converted.encodingLabel = "H.264"
+        // Both counters are UInt64 upstream and Int here; clamping instead of
+        // trapping keeps a pathological session from crashing the stats panel.
+        converted.framesReceived = Int(min(framesReceived, UInt64(Int.max)))
+        converted.bytesReceived = Int(min(bytesReceived, UInt64(Int.max)))
+        converted.framebufferWidth = framebufferWidth
+        converted.framebufferHeight = framebufferHeight
+        return converted
+    }
+}
+
+// MARK: - Configuration
+
+struct QDSKConfiguration {
+    let host: String
+    let port: UInt16
+    /// The session connection code the host is showing.
+    let code: UInt32
+}
+
+// MARK: - Connection
+
+/// Owns one QDSK session.
+///
+/// Conforms to `QDSKChannel` so the three panels can use it unchanged: they
+/// only ever ask for a mode, a capability state, a connection flag, a send, and
+/// a request id.
+final class QDSKConnection: QDSKChannel {
+
+    // MARK: Configuration
+
+    private var config: QDSKConfiguration?
+
+    // MARK: Transport
+
+    private let stateQueue = DispatchQueue(label: "com.example.xlinkremote.qdsk",
+                                           qos: .userInitiated)
+    private var connection: NWConnection?
+    private var rxBuffer = Data()
+    private var isClosed = false
+    private var isStopping = false
+
+    // MARK: Handshake progress
+
+    private var sawHello = false
+
+    /// Guards the only mutable state the panels read from other threads.
+    private let stateLock = NSLock()
+    private var _capabilityState: QDSKCapabilityState = .unknown
+    private var _isConnected = false
+    /// Set once FT_ACK arrives. Caps may not be sent before this.
+    ///
+    /// Behind `stateLock`, unlike the state-queue-private flags below: it is read
+    /// by `isEstablished` from whatever thread calls `write` (the panel sessions
+    /// and the touch handlers do), while it is written on `stateQueue`.
+    private var authenticated = false
+    private var requestCounter: UInt32 = 1
+
+    // MARK: Media
+
+    /// Owns the VT decompression session. Touched only from `decodeQueue`:
+    /// created there on demand, dropped there on a viewport change. It used to
+    /// be written from the `stateQueue` in `connect` as well, which is the same
+    /// object reached from two queues for no benefit — creation is cheap and
+    /// the decode path already has to handle `nil`.
+    private var decoder: QDSKVideoDecoder?
+    private var streamWidth = 0
+    private var streamHeight = 0
+
+    /// Video frames are handed to the decoder here rather than on the main
+    /// queue; only the finished `CGImage` crosses over.
+    private let decodeQueue = DispatchQueue(label: "com.example.xlinkremote.qdsk.decode",
+                                            qos: .userInitiated)
+
+    // MARK: Statistics
+
+    private var stats = QDSKStats()
+    private var statsWindowStart = Date()
+    private var statsWindowFrames = 0
+    private var statsWindowBytes = 0
+
+    // MARK: Callbacks
+
+    /// Delivered on the main queue.
+    var onStateChange: ((QDSKConnectionState) -> Void)?
+    /// Delivered on the main queue.
+    var onFrame: ((CGImage) -> Void)?
+    /// Delivered on the main queue.
+    var onStats: ((QDSKStats) -> Void)?
+    /// Delivered on the main queue.
+    var onLog: ((String) -> Void)?
+    /// The remote surface size in pixels, delivered on the main queue.
+    ///
+    /// Separate from `onFrame` because the view needs it even when a frame is
+    /// dropped or fails to decode: without it `FramebufferView.imageRect` stays
+    /// zero, every touch maps to nothing, and the session looks connected but
+    /// does not respond. It fires once per size change, not per frame.
+    var onDesktopSize: ((Int, Int) -> Void)?
+    /// Inbound control/file/term bodies, still on the network queue. The panels
+    /// are `ObservableObject`s and hop to the main actor themselves.
+    ///
+    /// Guarded by `handlerLock` because a panel registers from the main thread
+    /// while the receive loop reads from `stateQueue`. One handler each: the
+    /// sheets show one panel at a time, and a second registration replaces the
+    /// first — which is the right outcome if a panel is closed and reopened.
+    private let handlerLock = NSLock()
+    private var controlHandler: ((QDSKControlMessage) -> Void)?
+    private var fileHandler: ((QDSKFileFrame) -> Void)?
+    private var termHandler: ((QDSKTermFrame) -> Void)?
+
+    func setControlHandler(_ handler: ((QDSKControlMessage) -> Void)?) {
+        handlerLock.lock()
+        controlHandler = handler
+        handlerLock.unlock()
+    }
+
+    func setFileHandler(_ handler: ((QDSKFileFrame) -> Void)?) {
+        handlerLock.lock()
+        fileHandler = handler
+        handlerLock.unlock()
+    }
+
+    func setTermHandler(_ handler: ((QDSKTermFrame) -> Void)?) {
+        handlerLock.lock()
+        termHandler = handler
+        handlerLock.unlock()
+    }
+
+    // MARK: QDSKChannel
+
+    var mode: QDSKChannelMode {
+        return .native
+    }
+
+    var capabilityState: QDSKCapabilityState {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _capabilityState
+    }
+
+    var isConnected: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _isConnected
+    }
+
+    func send(_ frame: Data, for feature: QDSKFeature) -> QDSKSendResult {
+        // The capability gate lives here, not in the panels, so it cannot be
+        // skipped by a future call site. A gated frame sent to a host that did
+        // not grant it is silently dropped, which is the worst failure mode:
+        // the panel waits for a reply that was never coming.
+        guard capabilityState.grants(feature.capability) else {
+            return .unavailable(.capabilityNotGranted(feature))
+        }
+        return write(frame) ? .sent : .disconnected
+    }
+
+    func makeRequestID() -> UInt32 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        let value = requestCounter
+        requestCounter &+= 1
+        if requestCounter == 0 { requestCounter = 1 }
+        return value
+    }
+
+    // MARK: Lifecycle
+
+    func connect(_ configuration: QDSKConfiguration) {
+        stateQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.closeTransport()
+            self.config = configuration
+            self.rxBuffer = Data()
+            self.isClosed = false
+            self.isStopping = false
+            self.setAuthenticated(false)
+            self.sawHello = false
+            // A reconnect must not inherit the previous session's held-button
+            // state: it is diffed against the next mask, so a stale non-zero
+            // value would fabricate a press — or worse, suppress a real one.
+            self.lastButtonMask = 0
+            self.streamWidth = 0
+            self.streamHeight = 0
+            self.setCapabilityState(.unknown)
+            self.setConnected(false)
+            self.stats = QDSKStats()
+            self.statsWindowStart = Date()
+            self.statsWindowFrames = 0
+            self.statsWindowBytes = 0
+            self.report(state: .connecting, log: "连接 \(configuration.host):\(configuration.port)")
+
+            guard let port = NWEndpoint.Port(rawValue: configuration.port) else {
+                self.fail("端口号无效：\(configuration.port)")
+                return
+            }
+
+            let parameters = NWParameters.tcp
+            if let tcp = parameters.defaultProtocolStack.internetProtocol as? NWProtocolTCP.Options {
+                // Pointer motion and key events are many tiny writes; Nagle
+                // coalescing turns them into visible lag.
+                tcp.noDelay = true
+                tcp.connectionTimeout = 10
+            }
+
+            let connection = NWConnection(host: NWEndpoint.Host(configuration.host),
+                                          port: port,
+                                          using: parameters)
+            self.connection = connection
+            connection.stateUpdateHandler = { [weak self] newState in
+                guard let self = self else { return }
+                self.stateQueue.async { self.handleTransportState(newState) }
+            }
+            connection.start(queue: self.stateQueue)
+        }
+    }
+
+    func disconnect() {
+        stateQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.isStopping = true
+            // A polite BYE beats an abrupt FIN: the host logs it as an
+            // intentional departure instead of a lost peer.
+            if let connection = self.connection, self.isAuthenticated {
+                let body = Data("client disconnecting".utf8)
+                let frame = QDSK.frame(type: .bye, body: body)
+                connection.send(content: frame, completion: .contentProcessed { _ in })
+            }
+            self.closeTransport()
+            self.isClosed = true
+            self.setConnected(false)
+            self.setCapabilityState(.unknown)
+            self.report(state: .idle, log: "已断开")
+        }
+    }
+
+    // MARK: Transport state
+
+    private func handleTransportState(_ newState: NWConnection.State) {
+        switch newState {
+        case .setup:
+            break
+
+        case .waiting(let error):
+            // "waiting" is nearly always "no route to that host". Reporting and
+            // closing beats retrying forever under a spinner.
+            let detail = Self.describe(error)
+            log("传输层等待：\(detail)")
+            if !isStopping { fail(detail) }
+            isClosed = true
+
+        case .ready:
+            log("TCP 已连接，发送 FT_CLIENTHELLO")
+            report(state: .handshaking("发送客户端握手"), log: nil)
+            startReceiving()
+            sendClientHello()
+
+        case .failed(let error):
+            let detail = Self.describe(error)
+            log("传输层失败：\(detail)")
+            if !isStopping { fail(detail) }
+            isClosed = true
+
+        case .cancelled:
+            break
+
+        @unknown default:
+            log("传输层未知状态")
+        }
+    }
+
+    /// Turns a POSIX/Network error into a sentence a person can act on.
+    private static func describe(_ error: NWError) -> String {
+        switch error {
+        case .posix(let code):
+            switch code {
+            case .ECONNREFUSED:
+                return "连接被拒绝：被控端没在监听这个端口，或防火墙拦了"
+            case .EHOSTUNREACH, .ENETUNREACH:
+                return "网络不可达：iPad 和被控端不在同一个局域网？"
+            case .ETIMEDOUT:
+                return "连接超时：IP 或端口不对，或被控端没启动"
+            case .ECONNRESET:
+                return "连接被重置：被控端主动断开了"
+            case .ENETDOWN:
+                return "网络已断开"
+            default:
+                return "网络错误：代码 " + String(code.rawValue)
+            }
+        case .tls(let status):
+            return "TLS 错误：" + String(describing: status)
+        case .dns(let code):
+            return "无法解析主机名：" + String(describing: code)
+        default:
+            return "网络错误：" + String(describing: error)
+        }
+    }
+
+    // MARK: Handshake
+
+    /// Sends the 12-byte client hello.
+    ///
+    /// This must be the first bytes on the wire. The host classifies a new peer
+    /// by testing `probe[0] != 'R'` (`qdesk\transport.cpp`, the QDSK-vs-RFB
+    /// split) — it is *not* a magic-byte match, so what matters is that we are
+    /// not 'R'. Our low byte is 0x4B ('K'), which satisfies it either way; the
+    /// distinction matters only if someone later "improves" the magic and
+    /// assumes the check would reject it. The real cost of pausing is the
+    /// 1500 ms silence window: sit in it and the peer is classified as VNC,
+    /// which never answers a QDSK hello.
+    private func sendClientHello() {
+        guard let config = config, let connection = connection else { return }
+        let frame = QDSK.clientHelloFrame(code: config.code)
+        connection.send(content: frame, completion: .contentProcessed { [weak self] error in
+            guard let self = self else { return }
+            self.stateQueue.async {
+                if let error = error {
+                    self.fail("发送客户端握手失败：\(Self.describe(error))")
+                    return
+                }
+                self.log("FT_CLIENTHELLO 已发送（12 字节）")
+            }
+        })
+    }
+
+    /// The capability set this client asks for.
+    ///
+    /// Deliberately NOT `.all`: `relativePointer` is excluded. Granting it makes
+    /// the host read every `kind=0` event's x/y as a *delta* (`pointer_.MoveRel`)
+    /// instead of an absolute stream position, and this client sends absolute
+    /// touch coordinates — so asking for it would turn every tap into a wild
+    /// cursor jump proportional to where on the screen it landed. Relative
+    /// pointer is for a trackpad-style client; this is not one.
+    static let requestedCapabilities: QDSKCapabilities = [
+        .extendedButtons, .unicodeText, .cursorSync, .cursorImage,
+        .audio, .control, .file, .terminal
+    ]
+
+    /// Sends caps once, and only once the host has acknowledged the hello.
+    private func sendCapsIfReady() {
+        guard isAuthenticated else { return }
+        let frame = QDSK.capsFrame(Self.requestedCapabilities)
+        _ = write(frame)
+        log("FT_CAPS 已发送（请求能力 0x\(String(Self.requestedCapabilities.rawValue, radix: 16))，"
+            + "不含相对指针）")
+    }
+
+    // MARK: Receiving
+
+    private func startReceiving() {
+        guard let connection = connection, !isClosed else { return }
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 1 << 20) {
+            [weak self] content, _, isComplete, error in
+            guard let self = self else { return }
+            self.stateQueue.async {
+                if let content = content, !content.isEmpty {
+                    self.stats.bytesReceived &+= UInt64(content.count)
+                    self.statsWindowBytes += content.count
+                    self.rxBuffer.append(content)
+                    self.pump()
+                    if self.isClosed { return }
+                }
+
+                if let error = error {
+                    let detail = Self.describe(error)
+                    if !self.isStopping { self.fail(detail) }
+                    self.isClosed = true
+                    return
+                }
+
+                if isComplete {
+                    if !self.isStopping {
+                        self.fail("被控端关闭了连接")
+                    }
+                    self.isClosed = true
+                    return
+                }
+
+                self.startReceiving()
+            }
+        }
+    }
+
+    /// Consumes every complete frame in the buffer.
+    ///
+    /// `madeProgress` guards against an infinite loop if a branch ever fails to
+    /// advance the buffer. A frame is only removed once its whole body is here,
+    /// so a body split across TCP segments is simply waited for.
+    private func pump() {
+        var madeProgress = true
+        while madeProgress && !isClosed {
+            madeProgress = false
+
+            guard rxBuffer.count >= QDSK.headerLength else { return }
+
+            // The header is parsed from the buffer's own start index: `Data`
+            // slices keep a parent's indices, and indexing from 0 would trap.
+            let headerData = rxBuffer.subdata(in: rxBuffer.startIndex
+                                              ..< (rxBuffer.startIndex + QDSK.headerLength))
+            guard let header = QDSKFrameHeader.parse(headerData) else {
+                // A bad magic means the stream is not QDSK at all — most likely
+                // the user pointed the client at the VNC port. Say so instead of
+                // looping on garbage.
+                fail("对端不是 QDSK 服务端：收到的帧头无效。"
+                     + "请确认端口填的是 \(47891)，而不是 VNC 的 47895。")
+                return
+            }
+
+            let total = QDSK.headerLength + Int(header.bodyLength)
+            guard rxBuffer.count >= total else { return }   // body still in flight
+
+            let start = rxBuffer.startIndex
+            let body = rxBuffer.subdata(in: (start + QDSK.headerLength)..<(start + total))
+            rxBuffer.removeSubrange(start..<(start + total))
+            madeProgress = true
+
+            handle(header: header, body: body)
+        }
+    }
+
+    private func handle(header: QDSKFrameHeader, body: Data) {
+        switch header.type {
+        case .ack:
+            // Authentication accepted. Only NOW may caps be sent: the host
+            // discards a caps frame from an unauthenticated peer, and a silently
+            // dropped negotiation looks exactly like "the host grants nothing".
+            setAuthenticated(true)
+            report(state: .handshaking("等待画面参数"), log: "FT_ACK：认证通过")
+            sendCapsIfReady()
+            // The host drops a viewport from an unauthenticated peer, so any
+            // request the UI made while the handshake was running is now safe to
+            // repeat. The reference desktop client sends it at exactly this
+            // point too.
+            sendViewportIfKnown()
+
+        case .hello:
+            guard let info = QDSK.parseHello(body) else {
+                // Name the actual size: "shorter than 12" and "garbage in the
+                // middle" look the same to the user but need different fixes.
+                fail("FT_HELLO 无效（应为 12 字节，收到 \(body.count) 字节）")
+                return
+            }
+            // A second FT_HELLO means the host accepted a viewport change and is
+            // restarting the encoder: the old decoder's format description no
+            // longer matches, so it has to be rebuilt from the next keyframe.
+            // Without this the picture stays blank after a rotation.
+            //
+            // The state is deliberately left alone: the session never dropped, and
+            // flipping the UI back to "正在连接…" for one frame would look like a
+            // disconnect to the user.
+            if sawHello {
+                log("FT_HELLO：被控端已按新分辨率重启编码器")
+                // Rebuild on `decodeQueue`, where the decoder is actually read.
+                // Writing the property from `stateQueue` would race the decode
+                // that is still in flight for the previous geometry.
+                decodeQueue.async { [weak self] in
+                    self?.decoder = nil
+                }
+            }
+            sawHello = true
+            streamWidth = Int(info.width)
+            streamHeight = Int(info.height)
+            // Mirror into the stats snapshot: the settings panel shows the same
+            // fields for both protocols, and a zero there reads as "no picture".
+            stats.framebufferWidth = streamWidth
+            stats.framebufferHeight = streamHeight
+            log("FT_HELLO：\(info.codecName) \(info.width)x\(info.height) @ \(info.fps)fps")
+            // Announce the size before the codec check: the view needs it to map
+            // touches even in the case where the codec is refused, otherwise the
+            // failure screen sits behind a view that silently eats every tap.
+            let width = streamWidth
+            let height = streamHeight
+            DispatchQueue.main.async { [weak self] in
+                self?.onDesktopSize?(width, height)
+            }
+            guard info.isH264 else {
+                // Refusing here is the honest outcome: this target has no HEVC
+                // decoder, and a silently black screen would be blamed on the
+                // network.
+                fail("被控端正在发送 \(info.codecName)，本客户端只支持 H.264")
+                return
+            }
+            setConnected(true)
+            setCapabilityState(capabilityState)   // re-evaluate now that we are up
+            report(state: .connected, log: "已连接")
+            sendViewportIfKnown()
+
+        case .caps:
+            guard let granted = QDSK.parseCaps(body) else {
+                log("FT_CAPS 版本不受支持，忽略")
+                return
+            }
+            setCapabilityState(.negotiated(granted))
+            log("能力协商结果：0x\(String(granted.rawValue, radix: 16))")
+
+        case .video:
+            handleVideo(header: header, body: body)
+
+        case .stats:
+            // ASCII diagnostics, monitoring only.
+            if let text = String(data: body, encoding: .utf8) {
+                log("主机统计：\(text.trimmingCharacters(in: .whitespacesAndNewlines))")
+            }
+
+        case .cursor, .cursorImage:
+            // Remote cursor overlay is not drawn yet; the local pointer is used
+            // instead. Ignored rather than logged, since it is per-frame.
+            break
+
+        case .audioConfig:
+            // The codec description, sent once. Counting it as an audio frame
+            // would put the very first "1 frame" on screen before any sound
+            // existed.
+            log("FT_AUDIOCFG：\(body.count) 字节（Stage 2，暂不播放）")
+
+        case .audio:
+            // Stage 2. Counted so the UI can show that audio *is* arriving even
+            // before there is a player for it.
+            stats.audioFrames &+= 1
+
+        case .bye:
+            let reason = String(data: body, encoding: .utf8) ?? "未知原因"
+            log("FT_BYE：\(reason)")
+            fail(reason)
+
+        case .control:
+            if let message = QDSK.parseControl(body) {
+                handlerLock.lock()
+                let handler = controlHandler
+                handlerLock.unlock()
+                handler?(message)
+            }
+
+        case .file:
+            if let frame = QDSK.parseFileFrame(body) {
+                handlerLock.lock()
+                let handler = fileHandler
+                handlerLock.unlock()
+                handler?(frame)
+            }
+
+        case .term:
+            if let frame = QDSK.parseTermFrame(body) {
+                handlerLock.lock()
+                let handler = termHandler
+                handlerLock.unlock()
+                handler?(frame)
+            }
+
+        case .clientHello, .input, .viewport, .text, .secHello, .secAccept:
+            // Host never sends these. Ignoring is right: closing the session
+            // over one stray frame would be a worse failure than dropping it.
+            log("忽略方向不符的帧：\(header.type.displayName)")
+        }
+    }
+
+    // MARK: Video
+
+    private func handleVideo(header: QDSKFrameHeader, body: Data) {
+        let isKeyframe = (header.auxiliary & 0x0001) != 0
+        stats.framesReceived &+= 1
+        statsWindowFrames += 1
+        if isKeyframe { stats.keyframesReceived &+= 1 }
+        publishStatsIfDue()
+
+        // Decoding is handed off the network queue: it costs milliseconds per
+        // frame and blocking the receive loop on it would stall input replies.
+        decodeQueue.async { [weak self] in
+            guard let self = self else { return }
+            // Created on demand rather than only in `connect`: a viewport change
+            // drops the decoder (its format description no longer matches), and
+            // without this the next frame would find `nil` and return, leaving the
+            // picture permanently blank until the user reconnected.
+            if self.decoder == nil {
+                self.decoder = QDSKVideoDecoder()
+            }
+            guard let decoder = self.decoder else { return }
+            if let image = decoder.decode(body, isKeyframe: isKeyframe) {
+                DispatchQueue.main.async { [weak self] in
+                    self?.onFrame?(image)
+                }
+            }
+        }
+    }
+
+
+    // MARK: Viewport
+
+    /// Tells the host which geometry to encode.
+    ///
+    /// Called by the UI when the view size settles. The host clamps the request
+    /// (`kVpMinW`…`kVpMaxW`, and a 4 MP area cap) and never crops, so an
+    /// over-large value is safe — it simply gets clamped.
+    func updateViewport(width: CGFloat, height: CGFloat, scale: CGFloat) {
+        // Request in pixels, then clamp to what the host will accept. Sending an
+        // out-of-range value is not an error to the host, but it makes the log
+        // harder to read for no benefit.
+        let pixelWidth = Int((width * scale).rounded())
+        let pixelHeight = Int((height * scale).rounded())
+        guard pixelWidth > 0, pixelHeight > 0 else { return }
+        let clampedWidth = UInt16(min(max(pixelWidth, 160), 3200))
+        let clampedHeight = UInt16(min(max(pixelHeight, 120), 1600))
+        // The per-axis caps alone do not keep the request legal: 3200x1600 is
+        // 5.12 MP, over the host's 4 MP area cap. Shrinking both axes by the same
+        // factor preserves the aspect ratio the UI just laid out.
+        let area = Double(clampedWidth) * Double(clampedHeight)
+        var finalWidth = clampedWidth
+        var finalHeight = clampedHeight
+        if area > 4_000_000 {
+            let factor = (4_000_000.0 / area).squareRoot()
+            finalWidth = UInt16(max(160, (Double(clampedWidth) * factor).rounded(.down)))
+            finalHeight = UInt16(max(120, (Double(clampedHeight) * factor).rounded(.down)))
+        }
+        // Remember it before the auth gate: the UI knows the view size long
+        // before `FT_ACK` allows a viewport through.
+        //
+        // `layoutSubviews` fires on every layout pass, so an uncoalesced request
+        // would put a frame on the wire dozens of times per rotation. Only a real
+        // change is worth anything — and a repeat would restart the host's
+        // encoder for the same geometry, costing a keyframe each time.
+        if let previous = pendingViewport,
+           previous.width == finalWidth, previous.height == finalHeight {
+            return
+        }
+        pendingViewport = (finalWidth, finalHeight)
+        guard streamWidth > 0, streamHeight > 0 else { return }
+        let frame = QDSK.viewportFrame(width: finalWidth, height: finalHeight, fit: true)
+        _ = write(frame)
+        log("FT_VIEWPORT：\(finalWidth)x\(finalHeight)（FIT）")
+    }
+
+    private func sendViewportIfKnown() {
+        // Replay the last viewport the UI asked for. `FT_VIEWPORT` is dropped by
+        // the host unless the peer is authenticated, so the very first request
+        // (sent from `.onAppear`, seconds before `FT_ACK`) lands in the bin. This
+        // is the retry that makes the geometry actually take effect.
+        guard let width = pendingViewport?.width,
+              let height = pendingViewport?.height else { return }
+        let frame = QDSK.viewportFrame(width: width, height: height, fit: true)
+        _ = write(frame)
+        log("FT_VIEWPORT 重发：\(width)x\(height)（FIT）")
+    }
+
+    // MARK: Input
+
+    /// Sends a pointer move in stream pixels.
+    func sendPointerMove(x: Int, y: Int) {
+        _ = write(QDSK.inputFrame(kind: .move,
+                                  x: Int32(x), y: Int32(y)))
+    }
+
+    /// Sends an absolute pointer move using normalized coordinates.
+    ///
+    /// The view reports touches in its own 0…1 space, so the conversion to
+    /// stream pixels happens here where the current geometry is known.
+    func sendPointerMove(normalizedX: Double, normalizedY: Double) {
+        guard streamWidth > 0, streamHeight > 0 else { return }
+        let x = Int((normalizedX * Double(streamWidth)).rounded())
+        let y = Int((normalizedY * Double(streamHeight)).rounded())
+        sendPointerMove(x: min(max(x, 0), streamWidth - 1),
+                        y: min(max(y, 0), streamHeight - 1))
+    }
+
+    func sendPointerButton(_ button: UInt8, down: Bool) {
+        _ = write(QDSK.inputFrame(kind: .button,
+                                  a: UInt32(button),
+                                  b: down ? 1 : 0))
+    }
+
+    /// `delta` is a signed wheel amount in units of 120 per notch.
+    ///
+    /// The horizontal flag is bit 0 of `b` (`kInputWheelHorizontal == 0x0001` on
+    /// the host). It used to be written as 0x0002 here, which the host reads as
+    /// "no flags" — so a horizontal swipe scrolled vertically instead.
+    func sendWheel(delta: Int32, horizontal: Bool = false) {
+        // `delta` is a Windows wheel delta: +120 is one notch forward (content
+        // moves up), -120 one notch back. The host forwards it unchanged into
+        // `MOUSEEVENTF_WHEEL`'s `mouseData`, so no sign fix-up is needed here.
+        //
+        // `horizontal` is accepted but cannot work on this connection today: the
+        // host's non-relative path drops it outright (`session.cpp`: `if
+        // (horizontal) break;` — "legacy wire format has no horizontal wheel"),
+        // and horizontal needs `kCapRelPointer`. We deliberately do not request
+        // that capability, because granting it also turns `kind == 0` into a
+        // relative move, and `FramebufferView` sends absolute coordinates. So the
+        // flag is correct on the wire and simply ignored on the far end; it is
+        // kept so that enabling relative pointer later needs no client change.
+        _ = write(QDSK.inputFrame(kind: .wheel,
+                                  a: UInt32(bitPattern: delta),
+                                  b: horizontal ? 0x0001 : 0))
+    }
+
+    func sendKey(virtualKey: UInt16, down: Bool) {
+        _ = write(QDSK.inputFrame(kind: .key,
+                                  a: UInt32(virtualKey),
+                                  b: down ? 1 : 0))
+    }
+
+    // MARK: Frame-level adapters
+    //
+    // `FramebufferView` speaks the VNC vocabulary: a pointer arrives as one
+    // 8-bit button mask (bit 0 left, bit 1 middle, bit 2 right), and a key
+    // arrives as an X11 keysym. QDSK speaks a different vocabulary: discrete
+    // button events carrying one button index, and Windows virtual-key codes.
+    //
+    // These two adapters exist so `FramebufferView` needs no branch on protocol
+    // and no knowledge of either dialect. Doing the translation here also keeps
+    // it next to the frame builder that has to agree with it.
+
+    /// Existing button state, so a mask can be diffed into discrete events.
+    ///
+    /// A mask alone cannot say *which* button changed, and the host wants press /
+    /// release per button. Diffing against the last mask is what recovers that,
+    /// and it is why this is stored rather than derived.
+    private var lastButtonMask: UInt8 = 0
+
+    /// The most recent geometry the UI asked for, kept so it can be replayed
+    /// once the host is willing to accept it (i.e. after `FT_ACK`).
+    private var pendingViewport: (width: UInt16, height: UInt16)?
+
+    /// Translates one VNC pointer event (absolute position + button mask) into a
+    /// QDSK move plus any button transitions the mask implies.
+    func sendPointer(buttonMask: UInt8, x: Int, y: Int) {
+        sendPointerMove(x: x, y: y)
+
+        let changed = buttonMask ^ lastButtonMask
+        guard changed != 0 else { return }
+
+        // VNC packs the three buttons into bits 0/1/2 as left/middle/right, but
+        // QDSK numbers them 1=left, 2=right, 3=middle — note that right and
+        // middle are swapped relative to VNC's bit order, and that 0 is not a
+        // valid button. Using the bit index as the button id would send 0 for a
+        // left click (undefined on the host) and report a middle click as a left
+        // one. The table below is the only correct translation.
+        let buttonForBit: [UInt8] = [
+            1,   // bit 0: VNC left   -> QDSK 1 left
+            3,   // bit 1: VNC middle -> QDSK 3 middle
+            2    // bit 2: VNC right  -> QDSK 2 right
+        ]
+
+        for bitIndex in 0..<3 {
+            let bit = UInt8(1) << UInt8(bitIndex)
+            guard changed & bit != 0 else { continue }
+            let down = buttonMask & bit != 0
+            sendPointerButton(buttonForBit[bitIndex], down: down)
+        }
+
+        // Bits 3 and 4 are not buttons at all: VNC encodes a scroll notch as a
+        // press of "wheel up" / "wheel down" followed by its release. QDSK has a
+        // real wheel event, so the press becomes one notch and the release is
+        // consumed — which is why the old code's `for 0..<3` silently threw
+        // every scroll away.
+        //
+        // Sign: the host's absolute path copies this delta straight into
+        // `MOUSEEVENTF_WHEEL`'s `mouseData`, where POSITIVE means rotated forward
+        // (away from the user, content scrolls up). So VNC's wheel-up notch is
+        // +120 and wheel-down is -120 — the opposite of the naive reading.
+        for (bit, delta) in [(UInt8(1) << 3, Int32(120)),
+                             (UInt8(1) << 4, Int32(-120))] {
+            guard changed & bit != 0, buttonMask & bit != 0 else { continue }
+            sendWheel(delta: delta)
+        }
+
+        lastButtonMask = buttonMask
+    }
+
+    /// Translates one X11 keysym into a Windows virtual-key code.
+    ///
+    /// Only the part of the keysym space an on-screen or hardware keyboard can
+    /// actually produce is mapped. An unmapped keysym is dropped rather than
+    /// guessed: sending a wrong virtual key types a wrong character, which is
+    /// worse than a keystroke that does nothing.
+    func sendKey(keysym: UInt32, down: Bool) {
+        guard let virtualKey = Self.virtualKey(forKeysym: keysym) else { return }
+        sendKey(virtualKey: virtualKey, down: down)
+    }
+
+    /// Maps an X11 keysym to a Windows virtual-key code.
+    ///
+    /// Returns nil for anything not in the table. See `sendKey(keysym:down:)`
+    /// for why silence beats a guess.
+    static func virtualKey(forKeysym keysym: UInt32) -> UInt16? {
+        // Printable ASCII travels unchanged: X11 keysyms for 0x20…0x7E are the
+        // ASCII codes, and Windows virtual-key codes for letters and digits are
+        // their uppercase ASCII too. Lowercase letters must be uppercased —
+        // `VK_A` is 0x41 and there is no separate lowercase code; the shift
+        // state is the modifier, not the code.
+        switch keysym {
+        case 0x20...0x7E:
+            let scalar = Character(UnicodeScalar(UInt8(keysym)))
+            let upper = String(scalar).uppercased().unicodeScalars.first
+            if let upper = upper, upper.value <= 0x7E, upper.value >= 0x20 {
+                return UInt16(upper.value)
+            }
+            return UInt16(keysym)
+        default:
+            break
+        }
+
+        switch keysym {
+        // Editing and whitespace.
+        case 0xFF0D: return 0x0D   // Return
+        case 0xFF09: return 0x09   // Tab
+        case 0xFF1B: return 0x1B   // Escape
+        case 0xFF08: return 0x08   // BackSpace
+        case 0xFFFF: return 0x2E   // Delete
+        case 0xFF63: return 0x2D   // Insert
+        case 0xFF50: return 0x24   // Home
+        case 0xFF57: return 0x23   // End
+        case 0xFF55: return 0x21   // Prior / PageUp
+        case 0xFF56: return 0x22   // Next / PageDown
+        case 0xFF51: return 0x25   // Left
+        case 0xFF52: return 0x26   // Up
+        case 0xFF53: return 0x27   // Right
+        case 0xFF54: return 0x28   // Down
+        // Modifiers.
+        case 0xFFE1, 0xFFE2: return 0x10   // Shift_L / Shift_R
+        case 0xFFE3, 0xFFE4: return 0x11   // Control_L / Control_R
+        case 0xFFE9, 0xFFEA: return 0x12   // Alt_L / Alt_R
+        case 0xFFEB, 0xFFEC: return 0x5B   // Super_L / Super_R -> Left Win
+        case 0xFFE5: return 0x14            // Caps_Lock
+        case 0xFF7F: return 0x91            // Num_Lock
+        case 0xFF14: return 0x91            // Scroll_Lock
+        // Function keys F1…F12 are evenly spaced in the keysym range.
+        case 0xFFBE...0xFFC9:
+            return UInt16(0x70 + (keysym - 0xFFBE))
+        // Keypad, for a numeric pad on a hardware keyboard.
+        case 0xFF95: return 0x60   // KP_Home / KP_0 region
+        case 0xFFB0...0xFFB9:
+            return UInt16(0x60 + (keysym - 0xFFB0))
+        case 0xFFAA: return 0x6A   // KP_Multiply
+        case 0xFFAB: return 0x6B   // KP_Add
+        case 0xFFAD: return 0x6D   // KP_Subtract
+        case 0xFFAF: return 0x6F   // KP_Divide
+        case 0xFF8D: return 0x0D   // KP_Enter
+        case 0xFFAE: return 0x6E   // KP_Decimal
+        default: return nil
+        }
+    }
+
+    /// Sends a run of UTF-8 text as FT_TEXT.
+    ///
+    /// Gated on the unicode-text capability: the host counts an ungranted text
+    /// frame as dropped and never answers, so a paste would vanish.
+    func sendText(_ text: String) {
+        guard capabilityState.grants(.unicodeText) else { return }
+        let bytes = Array(text.utf8)
+        guard !bytes.isEmpty else { return }
+
+        // FT_TEXT carries at most 16 KiB. The Android client refuses anything
+        // longer outright, but that limit belongs to its single-line input box,
+        // not to the protocol: the host injects each FT_TEXT frame on its own
+        // (`HandleText` → `InjectUtf8Text`), with no notion of a "whole string".
+        // So splitting is legal and strictly better than dropping — pasting a
+        // file used to look like the clipboard did nothing at all.
+        //
+        // The cut is made on a UTF-8 sequence boundary, never mid-character: each
+        // chunk is decoded independently by the host, so a split multi-byte
+        // character would arrive as two replacement characters. Byte value
+        // 0b10xxxxxx is *only* ever a continuation byte, so walking backwards
+        // while one is found lands exactly on the start of the next character.
+        //
+        // One side effect worth knowing: the host logs each FT_TEXT body verbatim
+        // (`session.cpp`, `Log(0, ..., std::string(p, len))`). Ten chunks of a
+        // pasted file are ten full copies in the host log, so this path is for
+        // clipboard-sized text; bulk data belongs in the file channel.
+        let limit = 16_384
+        if bytes.count > limit {
+            let frames = (bytes.count + limit - 1) / limit
+            log("剪贴板 \(bytes.count) 字节，超过单帧 \(limit) 上限，将分 \(frames) 帧发送")
+        }
+        var start = 0
+        while start < bytes.count {
+            var end = min(start + limit, bytes.count)
+            if end < bytes.count {
+                while end > start, (bytes[end] & 0xC0) == 0x80 {
+                    end -= 1
+                }
+                // A single character larger than the whole budget cannot be split
+                // any further; drop it rather than sending an invalid sequence.
+                if end == start { break }
+            }
+            _ = write(QDSK.frame(type: .text, body: Data(bytes[start..<end])))
+            start = end
+        }
+    }
+
+    // MARK: Writing
+
+    /// Queues one complete frame. Returns false when the socket is gone.
+    ///
+    /// Called from any thread: the send itself is thread-safe on `NWConnection`.
+    @discardableResult
+    private func write(_ frame: Data) -> Bool {
+        guard let connection = connection, isEstablished else { return false }
+        connection.send(content: frame, completion: .contentProcessed { [weak self] error in
+            guard let error = error, let self = self else { return }
+            self.stateQueue.async {
+                self.log("发送失败：\(Self.describe(error))")
+            }
+        })
+        return true
+    }
+
+    /// Whether the socket is in a state that can carry a write.
+    ///
+    /// This is on the hot input path — every touch sample calls it — so it is
+    /// kept to one uncontended `NSLock` acquire and no allocation. Contention is
+    /// against the stats publisher only, which is not on the touch path.
+    private var isEstablished: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        // `authenticated` rather than `_isConnected`: the latter only becomes
+        // true on FT_HELLO, but the frames that must go out between FT_ACK and
+        // FT_HELLO — FT_CAPS and the replayed FT_VIEWPORT — are exactly the ones
+        // this gate used to swallow. The host is willing to accept them there
+        // and is the authority on whether the session still exists.
+        return _isConnected || authenticated
+    }
+
+    // MARK: State helpers
+
+    private var isAuthenticated: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return authenticated
+    }
+
+    private func setAuthenticated(_ value: Bool) {
+        stateLock.lock()
+        authenticated = value
+        stateLock.unlock()
+    }
+
+    private func setCapabilityState(_ state: QDSKCapabilityState) {
+        stateLock.lock()
+        _capabilityState = state
+        stateLock.unlock()
+    }
+
+    private func setConnected(_ connected: Bool) {
+        stateLock.lock()
+        _isConnected = connected
+        stateLock.unlock()
+    }
+
+    private func report(state: QDSKConnectionState, log message: String?) {
+        if let message = message { self.log(message) }
+        DispatchQueue.main.async { [weak self] in
+            self?.onStateChange?(state)
+        }
+    }
+
+    private func log(_ message: String) {
+        DispatchQueue.main.async { [weak self] in
+            self?.onLog?(message)
+        }
+    }
+
+    private func fail(_ message: String) {
+        setConnected(false)
+        report(state: .failed(message), log: nil)
+        closeTransport()
+    }
+
+    private func closeTransport() {
+        connection?.stateUpdateHandler = nil
+        connection?.cancel()
+        connection = nil
+    }
+
+    // MARK: Statistics
+
+    private func publishStatsIfDue() {
+        let elapsed = Date().timeIntervalSince(statsWindowStart)
+        guard elapsed >= 1.0 else { return }
+        stats.framesPerSecond = Double(statsWindowFrames) / elapsed
+        stats.megabitsPerSecond = Double(statsWindowBytes) * 8.0 / elapsed / 1_000_000.0
+        statsWindowFrames = 0
+        statsWindowBytes = 0
+        statsWindowStart = Date()
+        let snapshot = stats
+        DispatchQueue.main.async { [weak self] in
+            self?.onStats?(snapshot)
+        }
+    }
+}
+
+// MARK: - H.264 decoder
+
+/// Decodes one Annex-B access unit at a time.
+///
+/// `VTDecompressionSession` requires the format description (SPS/PPS) before it
+/// will decode anything, and the host sends those in-band as part of the first
+/// keyframe. So the first keyframe is scanned for parameter sets, the session is
+/// created from them, and only then is that frame decoded — otherwise the
+/// opening seconds are a black screen even though frames are arriving.
+final class QDSKVideoDecoder {
+
+    private var session: VTDecompressionSession?
+    private var formatDescription: CMVideoFormatDescription?
+    /// Frames decoded so far, exposed for the diagnostics line.
+    private(set) var decodedCount: UInt64 = 0
+
+    /// Decodes `annexB` and returns a finished image, or nil when the frame
+    /// carried no picture (a parameter-set-only keyframe) or could not decode.
+    func decode(_ annexB: Data, isKeyframe: Bool) -> CGImage? {
+        if formatDescription == nil {
+            guard isKeyframe, let description = Self.makeFormatDescription(from: annexB) else {
+                // Nothing decodable yet. Dropping is correct: feeding a delta
+                // frame to a session that does not exist would just fail.
+                return nil
+            }
+            formatDescription = description
+            guard makeSession(description) else { return nil }
+        }
+
+        guard let description = formatDescription, let session = session else { return nil }
+
+        var blockBuffer: CMBlockBuffer?
+        var status = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: annexB.count,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: annexB.count,
+            flags: 0,
+            blockBufferOut: &blockBuffer)
+        guard status == kCMBlockBufferNoErr, let block = blockBuffer else { return nil }
+
+        status = annexB.withUnsafeBytes { raw -> OSStatus in
+            guard let base = raw.baseAddress else { return -1 }
+            return CMBlockBufferReplaceDataBytes(with: base,
+                                                 blockBuffer: block,
+                                                 offsetIntoDestination: 0,
+                                                 dataLength: annexB.count)
+        }
+        guard status == kCMBlockBufferNoErr else { return nil }
+
+        var sampleBuffer: CMSampleBuffer?
+        var sampleSize = annexB.count
+        status = CMSampleBufferCreateReady(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: block,
+            formatDescription: description,
+            sampleCount: 1,
+            sampleTimingEntryCount: 0,
+            sampleTimingArray: nil,
+            sampleSizeEntryCount: 1,
+            sampleSizeArray: &sampleSize,
+            sampleBufferOut: &sampleBuffer)
+        guard status == kCMBlockBufferNoErr, let sample = sampleBuffer else { return nil }
+
+        var image: CGImage?
+        let flags = VTDecodeFrameFlags(rawValue: 0)
+        var outFlags = VTDecodeInfoFlags(rawValue: 0)
+        let decoded = VTDecompressionSessionDecodeFrame(
+            session,
+            sampleBuffer: sample,
+            flags: flags,
+            infoFlagsOut: &outFlags) { [weak self] status, _, imageBuffer, _, _ in
+                guard status == noErr, let imageBuffer = imageBuffer else { return }
+                var created: CGImage?
+                VTCreateCGImageFromCVPixelBuffer(imageBuffer, options: nil, imageOut: &created)
+                image = created
+                self?.decodedCount &+= 1
+            }
+        guard decoded == noErr else { return nil }
+
+        // VTDecompressionSessionDecodeFrame is asynchronous: it returns as soon
+        // as the frame is queued, and the output handler runs later on VT's own
+        // queue. Without this barrier `return image` below always runs first and
+        // returns nil — every frame dropped, the session looking perfectly
+        // healthy (handshake done, stats ticking, logs normal) while the user
+        // stares at a black screen.
+        //
+        // Blocking here is acceptable because `decode` is only ever called from
+        // `decodeQueue`, which is serial and already off the receive path. The
+        // call is also what drains the pending frames: the handler above runs
+        // synchronously inside it, so `image` is populated by the time it
+        // returns.
+        VTDecompressionSessionWaitForAsynchronousFrames(session)
+
+        return image
+    }
+
+    // MARK: Session
+
+    private func makeSession(_ description: CMVideoFormatDescription) -> Bool {
+        let attributes: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String:
+                Int(kCVPixelFormatType_32BGRA),
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:]
+        ]
+        var created: VTDecompressionSession?
+        let status = VTDecompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            formatDescription: description,
+            decoderSpecification: nil,
+            imageBufferAttributes: attributes as CFDictionary,
+            outputCallback: nil,
+            decompressionSessionOut: &created)
+        guard status == noErr, let created = created else { return false }
+        session = created
+        return true
+    }
+
+    // MARK: Parameter sets
+
+    /// Scans an Annex-B access unit for SPS (type 7) and PPS (type 8) and builds
+    /// a format description from them.
+    ///
+    /// The host sends both in-band with every keyframe, so no out-of-band
+    /// configuration is needed. Returns nil when either is missing — a keyframe
+    /// without parameter sets cannot start a decoder.
+    static func makeFormatDescription(from annexB: Data) -> CMVideoFormatDescription? {
+        var parameterSets: [[UInt8]] = []
+        for type in [UInt8(7), UInt8(8)] {
+            if let set = findNALUnit(type: type, in: annexB) {
+                parameterSets.append(set)
+            }
+        }
+        guard parameterSets.count == 2 else { return nil }
+
+        // The pointers handed to VideoToolbox must stay valid for the whole
+        // call, so the sets are copied into ONE flat allocation and sliced
+        // inside it. Taking `baseAddress` from a nested `withUnsafeBufferPointer`
+        // would let the pointer escape the closure it came from, which is
+        // undefined behaviour even though it usually appears to work.
+        let totalBytes = parameterSets.reduce(0) { $0 + $1.count }
+        let flat = UnsafeMutablePointer<UInt8>.allocate(capacity: totalBytes)
+        defer { flat.deallocate() }
+
+        var offsets: [Int] = []
+        var sizes: [Int] = []
+        var cursor = 0
+        for set in parameterSets {
+            offsets.append(cursor)
+            sizes.append(set.count)
+            set.withUnsafeBufferPointer { inner in
+                if let base = inner.baseAddress {
+                    flat.advanced(by: cursor).update(from: base, count: inner.count)
+                }
+            }
+            cursor += set.count
+        }
+
+        var pointers: [UnsafePointer<UInt8>] = offsets.map { flat.advanced(by: $0) }
+
+        var description: CMVideoFormatDescription?
+        let status = pointers.withUnsafeMutableBufferPointer { pointerBuffer in
+            sizes.withUnsafeBufferPointer { sizeBuffer in
+                CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                    allocator: kCFAllocatorDefault,
+                    parameterSetCount: pointerBuffer.count,
+                    parameterSetPointers: pointerBuffer.baseAddress!,
+                    parameterSetSizes: sizeBuffer.baseAddress!,
+                    nalUnitHeaderLength: 4,
+                    formatDescriptionOut: &description)
+            }
+        }
+        guard status == noErr else { return nil }
+        return description
+    }
+
+    /// Finds one NAL unit of `type` in an Annex-B buffer.
+    ///
+    /// Handles both 3-byte (`00 00 01`) and 4-byte (`00 00 00 01`) start codes,
+    /// because encoders use either and the host does not promise one.
+    static func findNALUnit(type: UInt8, in data: Data) -> [UInt8]? {
+        let bytes = [UInt8](data)
+        var index = 0
+        while index + 3 < bytes.count {
+            var headerLength = 0
+            if bytes[index] == 0, bytes[index + 1] == 0, bytes[index + 2] == 1 {
+                headerLength = 3
+            } else if index + 4 < bytes.count,
+                      bytes[index] == 0, bytes[index + 1] == 0,
+                      bytes[index + 2] == 0, bytes[index + 3] == 1 {
+                headerLength = 4
+            }
+            guard headerLength > 0 else {
+                index += 1
+                continue
+            }
+            let nalStart = index + headerLength
+            guard nalStart < bytes.count else { return nil }
+            let nalType = bytes[nalStart] & 0x1F
+            if nalType == type {
+                // The unit runs to the next start code, or to the end.
+                var end = bytes.count
+                var scan = nalStart + 1
+                while scan + 2 < bytes.count {
+                    if bytes[scan] == 0, bytes[scan + 1] == 0,
+                       bytes[scan + 2] == 1 || (bytes[scan + 2] == 0
+                                                && scan + 3 < bytes.count
+                                                && bytes[scan + 3] == 1) {
+                        end = scan
+                        break
+                    }
+                    scan += 1
+                }
+                return Array(bytes[nalStart..<end])
+            }
+            index = nalStart
+        }
+        return nil
+    }
+}

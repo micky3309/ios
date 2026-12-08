@@ -42,6 +42,7 @@
 //
 
 import Foundation
+import CoreGraphics
 import CryptoKit
 
 // MARK: - Protocol constants
@@ -164,11 +165,82 @@ enum QDSK {
     }
 }
 
+// MARK: - Session hello
+
+/// `HelloPayload`: the host's answer to a good client hello.
+///
+/// `codec` is the only field with a correctness consequence: 0 is H.264 and 1
+/// is HEVC. The decoder here is H.264-only, so a host streaming HEVC cannot be
+/// decoded and has to be refused with a real message rather than a black
+/// screen that looks like a network fault.
+struct QDSKHelloInfo: Equatable {
+
+    static let codecH264: UInt16 = 0
+    static let codecHEVC: UInt16 = 1
+
+    let version: UInt16
+    let codec: UInt16
+    let width: UInt16
+    let height: UInt16
+    let fps: UInt16
+
+    var isH264: Bool {
+        return codec == QDSKHelloInfo.codecH264
+    }
+
+    var codecName: String {
+        switch codec {
+        case QDSKHelloInfo.codecH264: return "H.264"
+        case QDSKHelloInfo.codecHEVC: return "HEVC"
+        default: return "编码 \(codec)"
+        }
+    }
+
+    /// Stream geometry is not known until this arrives, so it is reported as
+    /// zero-safe: a host that sends 0x0 is malformed but must not divide by
+    /// zero somewhere downstream.
+    var size: CGSize {
+        return CGSize(width: Int(width), height: Int(height))
+    }
+}
+
+// MARK: - Input events
+
+/// `InputEvent.kind`.
+///
+/// The host dispatches on these exact numbers (`session.cpp`, the input switch);
+/// anything else is counted as dropped. `move` and `moveRelative` differ in
+/// whether `x`/`y` are absolute stream pixels or deltas, which is why they are
+/// separate cases rather than a flag.
+enum QDSKInputKind: UInt32 {
+    /// Absolute pointer position in stream pixels.
+    case move = 0
+    /// A button transition. `a` = button id, `b` = 1 pressed / 0 released.
+    case button = 1
+    /// `a` = signed wheel delta, one notch is 120. Bit 1 of `b` = horizontal.
+    case wheel = 2
+    /// `a` = Windows virtual-key code, `b` = 1 down / 0 up.
+    case key = 3
+    /// Relative pointer motion: `x`/`y` are deltas, not coordinates.
+    case moveRelative = 5
+}
+
 // MARK: - Frame types
 
 /// `WireHdr.type`. Only the three that the panels use are named; the media ones
 /// are listed so a log dump is readable rather than a row of numbers.
 enum QDSKFrameType: UInt8 {
+    // ---- session / media (1-5) ------------------------------------------
+    // These were missing until the native transport landed. Their absence was
+    // not cosmetic: `QDSKFrameHeader.parse` refuses any type it cannot map, so
+    // with only 6-17 named, the very first frame a host sends (FT_HELLO) was
+    // rejected as a corrupt header and the handshake could never complete.
+    case hello = 1
+    case video = 2
+    case stats = 3
+    case input = 4
+    case bye = 5
+
     case clientHello = 6
     case ack = 7
     case viewport = 8
@@ -182,8 +254,17 @@ enum QDSKFrameType: UInt8 {
     case file = 16
     case term = 17
 
+    // ---- P2 secure channel ----------------------------------------------
+    case secHello = 18
+    case secAccept = 19
+
     var displayName: String {
         switch self {
+        case .hello: return "Hello"
+        case .video: return "Video"
+        case .stats: return "Stats"
+        case .input: return "Input"
+        case .bye: return "Bye"
         case .clientHello: return "ClientHello"
         case .ack: return "Ack"
         case .viewport: return "Viewport"
@@ -196,6 +277,23 @@ enum QDSKFrameType: UInt8 {
         case .control: return "Ctrl"
         case .file: return "File"
         case .term: return "Term"
+        case .secHello: return "SecHello"
+        case .secAccept: return "SecAccept"
+        }
+    }
+
+    /// Whether the host is allowed to send this type at all. Used by the
+    /// transport to drop a direction it does not implement instead of
+    /// mis-parsing it — FT_AUDIO before audio exists here would otherwise
+    /// reach the video path.
+    var isHostToClient: Bool {
+        switch self {
+        case .hello, .video, .stats, .ack, .caps, .cursor, .cursorImage,
+             .audioConfig, .audio, .secAccept, .bye:
+            return true
+        case .input, .clientHello, .viewport, .text, .control, .file, .term,
+             .secHello:
+            return false
         }
     }
 }
@@ -758,6 +856,110 @@ extension QDSK {
         writer.u32(sequence)
         writer.raw(body)
         return writer.data
+    }
+
+    // ---- Session / media ------------------------------------------------
+
+    /// `ClientHello`: magic2, code, version, rsv — 12 bytes, all little-endian.
+    ///
+    /// `magic2` is not a copy of the frame magic: it is the separate
+    /// `kMagic2` constant, and the host rejects the hello outright when it does
+    /// not match. The whole payload must stay exactly 12 bytes — the host reads
+    /// it by offset, so a field appended here would fail its length check.
+    static func clientHelloFrame(code: UInt32,
+                                 version: UInt16 = 1) -> Data {
+        var body = QDSKWriter()
+        body.u32(magic2)
+        body.u32(code)
+        body.u16(version)
+        body.u16(0)          // rsv
+        return frame(type: .clientHello, body: body.data)
+    }
+
+    /// `CapsMsg`: version(2) + flags(2) + rsv(4) — 8 bytes.
+    ///
+    /// The host echoes exactly the bits it granted, so this is a *request*.
+    /// Anything not granted is silently dropped by the host when the matching
+    /// frame arrives, which is why `availability(for:)` checks the state and
+    /// never assumes a requested bit was accepted.
+    static func capsFrame(_ capabilities: QDSKCapabilities,
+                          version: UInt16 = QDSK.capsVersion) -> Data {
+        var body = QDSKWriter()
+        body.u16(version)
+        body.u16(capabilities.rawValue)
+        body.u32(0)          // rsv
+        return frame(type: .caps, body: body.data)
+    }
+
+    /// Parses the *body* of an FT_CAPS grant (header already stripped).
+    ///
+    /// Returns nil for an unknown version rather than guessing: a future host
+    /// may renumber the bits, and reading them anyway would report capabilities
+    /// that mean something else.
+    static func parseCaps(_ body: Data) -> QDSKCapabilities? {
+        var reader = QDSKReader(body)
+        guard let version = reader.u16(), version == capsVersion,
+              let flags = reader.u16() else { return nil }
+        return QDSKCapabilities(rawValue: flags)
+    }
+
+    /// `ViewportReq`: version(2) + width(2) + height(2) + flags(2).
+    ///
+    /// The controller owns the output geometry; the host only clamps it. Sent
+    /// when the local view size changes, so the stream matches the panel instead
+    /// of being scaled. `fit` asks for the whole desktop letterboxed rather than
+    /// cropped to the requested aspect.
+    static func viewportFrame(width: UInt16,
+                              height: UInt16,
+                              fit: Bool = true) -> Data {
+        var body = QDSKWriter()
+        body.u16(1)                       // version
+        body.u16(width)
+        body.u16(height)
+        body.u16(fit ? 0x0001 : 0)        // bit0 = FIT
+        return frame(type: .viewport, body: body.data)
+    }
+
+    /// Builds one `InputEvent`: kind(4) + x(4) + y(4) + a(4) + b(4).
+    ///
+    /// Every case goes through here so the 20-byte shape is written in exactly
+    /// one place. `sequence` is left 0: the host does not use it for input
+    /// ordering, and inventing a counter would only mislead a log reader.
+    static func inputFrame(kind: QDSKInputKind,
+                           x: Int32 = 0,
+                           y: Int32 = 0,
+                           a: UInt32 = 0,
+                           b: UInt32 = 0) -> Data {
+        var body = QDSKWriter()
+        body.u32(kind.rawValue)
+        body.i32(x)
+        body.i32(y)
+        body.u32(a)
+        body.u32(b)
+        return frame(type: .input, body: body.data)
+    }
+
+    /// Parses the body of an FT_HELLO (header already stripped).
+    ///
+    /// `HelloPayload` (`qdesk\common.h:125-132`): version(2) + codec(2) +
+    /// width(2) + height(2) + fps(2) + rsv(2) — twelve bytes, not ten. The rsv
+    /// field is read and discarded, but its presence is asserted: without that
+    /// check a truncated 10-byte frame from a buggy or hostile host would parse
+    /// cleanly and we would blame ourselves for the resulting blank picture
+    /// instead of the sender.
+    static func parseHello(_ body: Data) -> QDSKHelloInfo? {
+        var reader = QDSKReader(body)
+        guard let version = reader.u16(),
+              let codec = reader.u16(),
+              let width = reader.u16(),
+              let height = reader.u16(),
+              let fps = reader.u16(),
+              reader.u16() != nil else { return nil }
+        return QDSKHelloInfo(version: version,
+                             codec: codec,
+                             width: width,
+                             height: height,
+                             fps: fps)
     }
 
     // ---- CTRL -----------------------------------------------------------

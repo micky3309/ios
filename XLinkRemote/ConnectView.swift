@@ -19,6 +19,12 @@ struct ConnectView: View {
 
     @Binding var settings: AppSettings
     var state: RFBConnectionState
+    /// The direct-protocol state, shown when the picker is on QDSK.
+    ///
+    /// Passed as its own value instead of being folded into `state` above: the
+    /// two enums have different cases, and any merged type would have to drop
+    /// the handshake detail this screen exists to display.
+    var qdskState: QDSKConnectionState
     var logLines: [String]
     var onConnect: () -> Void
     var onCancel: () -> Void
@@ -31,34 +37,82 @@ struct ConnectView: View {
 
     init(settings: Binding<AppSettings>,
          state: RFBConnectionState,
+         qdskState: QDSKConnectionState,
          logLines: [String],
          onConnect: @escaping () -> Void,
          onCancel: @escaping () -> Void) {
         self._settings = settings
         self.state = state
+        self.qdskState = qdskState
         self.logLines = logLines
         self.onConnect = onConnect
         self.onCancel = onCancel
         self._portText = State(initialValue: String(settings.wrappedValue.port))
     }
 
+    /// The state line for whichever protocol is selected.
+    ///
+    /// Computed once and read in three places (busy flag, label, colour) so the
+    /// spinner, the text and the dot can never describe different sessions.
+    private var activeLabel: String {
+        switch settings.remoteProtocol {
+        case .vnc: return state.label
+        case .qdsk: return qdskState.label
+        }
+    }
+
     private var isBusy: Bool {
-        switch state {
-        case .connecting, .handshaking, .authenticating:
-            return true
-        default:
-            return false
+        switch settings.remoteProtocol {
+        case .vnc:
+            switch state {
+            case .connecting, .handshaking, .authenticating:
+                return true
+            default:
+                return false
+            }
+        case .qdsk:
+            switch qdskState {
+            case .connecting, .handshaking:
+                return true
+            default:
+                return false
+            }
         }
     }
 
     private var isConnected: Bool {
-        if case .connected = state { return true }
-        return false
+        switch settings.remoteProtocol {
+        case .vnc:
+            if case .connected = state { return true }
+            return false
+        case .qdsk:
+            if case .connected = qdskState { return true }
+            return false
+        }
     }
 
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    Picker("协议", selection: $settings.remoteProtocol) {
+                        ForEach(RemoteProtocol.allCases) { option in
+                            Text(option.title).tag(option)
+                        }
+                    }
+                    // Switching protocol ports the field too: 5900 and 47891 are
+                    // different servers, so keeping the old number would produce
+                    // a connection refused that looks like a network fault.
+                    .onChange(of: settings.remoteProtocol) { _, chosen in
+                        settings.port = chosen.defaultPort
+                        portText = String(chosen.defaultPort)
+                    }
+                } header: {
+                    Text("连接方式")
+                } footer: {
+                    Text(settings.remoteProtocol.detail)
+                }
+
                 Section {
                     TextField("主机地址，例如 192.168.1.20",
                               text: $settings.host)
@@ -70,13 +124,16 @@ struct ConnectView: View {
                     HStack {
                         Text("端口")
                         Spacer()
-                        TextField("5900", text: $portText)
+                        TextField(String(settings.remoteProtocol.defaultPort),
+                                  text: $portText)
                             .multilineTextAlignment(.trailing)
                             .keyboardType(.numberPad)
                             .frame(maxWidth: 110)
                     }
 
-                    SecureField("口令（主机上显示的 6 位连接码）",
+                    SecureField(settings.remoteProtocol == .qdsk
+                                ? "连接码（被控端屏幕上显示的 6 位数字）"
+                                : "口令（VNC 认证用）",
                                 text: $settings.password)
 
                     Toggle("记住口令（存入钥匙串）",
@@ -94,12 +151,12 @@ struct ConnectView: View {
                     if isBusy {
                         HStack {
                             ProgressView()
-                            Text(state.label)
+                            Text(activeLabel)
                                 .foregroundStyle(.secondary)
                             Spacer()
                         }
                     } else {
-                        Text(state.label)
+                        Text(activeLabel)
                             .foregroundStyle(statusColor)
                     }
 
@@ -169,11 +226,21 @@ struct ConnectView: View {
     }
 
     private var statusColor: Color {
-        switch state {
-        case .failed: return .red
-        case .connected: return .green
-        case .idle: return .secondary
-        default: return .primary
+        switch settings.remoteProtocol {
+        case .vnc:
+            switch state {
+            case .failed: return .red
+            case .connected: return .green
+            case .idle: return .secondary
+            default: return .primary
+            }
+        case .qdsk:
+            switch qdskState {
+            case .failed: return .red
+            case .connected: return .green
+            case .idle: return .secondary
+            default: return .primary
+            }
         }
     }
 }

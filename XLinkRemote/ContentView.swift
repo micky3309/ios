@@ -41,23 +41,31 @@ struct ContentView: View {
     /// SwiftUI then presents one sheet and silently drops the other.
     @State private var destination: RemoteDestination?
 
-    /// The QDSK (native-mode) channel handed to the power, file and terminal
-    /// panels.
+    /// The native QDSK transport, created on the first direct connection and
+    /// kept for the life of the view.
     ///
-    /// ============================ WHY IT IS UNAVAILABLE ===================
-    /// The panels speak the project's own QDSK protocol, and this build's live
-    /// connection is the RFB/VNC path (`RFBConnection` below) — there is no
-    /// native QDSK transport behind `QDSKChannel` in this target yet. Rather
-    /// than delete the panels or fake a connection, they are constructed with
-    /// `UnavailableChannel`, which reports `isConnected == false` and refuses to
-    /// send. Every panel checks the capability first and renders an explicit
-    /// "this needs a direct connection" state (with the feature's own
-    /// explanation), so the failure is visible and honest instead of a spinner
-    /// that never resolves.
+    /// ============================ WHY THIS IS OPTIONAL ====================
+    /// A VNC session has no QDSK transport at all, and building one would open a
+    /// second socket to a port that is not listening. So it is created lazily on
+    /// the first `remoteProtocol == .qdsk` connect and merely disconnected (not
+    /// discarded) when the session ends — reusing it keeps the request-id
+    /// counter monotonic across reconnects, which matters because the host
+    /// correlates replies by id.
+    @State private var qdskConnection: QDSKConnection?
+
+    /// The protocol the live session is speaking, captured at connect time.
     ///
-    /// When a QDSK transport is added, this is the single line that changes:
-    /// hold it in an `@StateObject`/`@State` and pass the real channel down.
-    private let qdskChannel: QDSKChannel = UnavailableChannel()
+    /// Kept separate from `settings.remoteProtocol` for the same reason
+    /// `connectedHost` is separate from `settings.host`: the picker stays
+    /// editable while connected, and the live session must not change protocol
+    /// underneath itself just because someone tapped the other option.
+    @State private var activeProtocol: RemoteProtocol = .vnc
+
+    /// QDSK state, mirroring the RFB one. Two sets rather than one shared set
+    /// because the two state machines have different cases and merging them
+    /// would mean a mapping function that can only lose information.
+    @State private var qdskState: QDSKConnectionState = .idle
+    @State private var qdskStats = QDSKStats()
 
     /// The address actually dialled, captured at `startConnection`. Kept apart
     /// from `settings.host` on purpose: the field is editable while a session is
@@ -80,6 +88,7 @@ struct ContentView: View {
                 ConnectView(
                     settings: $settings,
                     state: connectionState,
+                    qdskState: qdskState,
                     logLines: logLines,
                     onConnect: startConnection,
                     onCancel: stopConnection)
@@ -88,6 +97,13 @@ struct ContentView: View {
         .onAppear {
             if connection == nil {
                 connection = makeConnection()
+            }
+            // Seed the frozen protocol from the saved preference, so the corner
+            // dot and the panel host describe the protocol the picker is on even
+            // before the first connection. Without this the app would sit on the
+            // `.vnc` default while the form claims QDSK.
+            if !isShowingRemote {
+                activeProtocol = settings.remoteProtocol
             }
         }
         .onChange(of: settings) { _, newValue in
@@ -101,8 +117,52 @@ struct ContentView: View {
     /// on "connected": an authenticated but blank session is exactly the state
     /// where a user needs to still see the log.
     private var isShowingRemote: Bool {
-        if case .connected = connectionState { return true }
-        return false
+        switch activeProtocol {
+        case .vnc:
+            if case .connected = connectionState { return true }
+            return false
+        case .qdsk:
+            if case .connected = qdskState { return true }
+            return false
+        }
+    }
+
+    /// The channel the panels talk to.
+    ///
+    /// A VNC session gets `UnavailableChannel` — the panels then explain why
+    /// their features need a direct connection rather than spinning. A QDSK
+    /// session gets the real transport.
+    private var qdskChannel: QDSKChannel {
+        if activeProtocol == .qdsk, let connection = qdskConnection {
+            return connection
+        }
+        return unavailableChannel
+    }
+
+    /// Kept as one stable instance so a panel's capability check cannot race a
+    /// freshly built object.
+    private static let sharedUnavailable = UnavailableChannel()
+    private var unavailableChannel: QDSKChannel { return Self.sharedUnavailable }
+
+    /// Dot colour for the current session. Both protocols funnel through one
+    /// function so the corner dot cannot disagree with the panel's status line.
+    private var sessionColor: Color {
+        switch activeProtocol {
+        case .vnc: return connectionState.color
+        case .qdsk: return qdskState.color
+        }
+    }
+
+    /// The numbers the settings panel shows, in whichever protocol's terms.
+    ///
+    /// `SettingsPanel` was written against `RFBStats`, so the direct session is
+    /// converted rather than teaching that panel a second shape. Latency stays
+    /// zero because QDSK has no round trip to time.
+    private var panelStats: RFBStats {
+        switch activeProtocol {
+        case .vnc: return stats
+        case .qdsk: return qdskStats.asRFBStats
+        }
     }
 
     // MARK: Remote screen
@@ -116,7 +176,8 @@ struct ContentView: View {
             image: frameImage,
             framebufferSize: framebufferSize,
             twoFingerTapIsRightClick: settings.twoFingerTapIsRightClick,
-            connection: connection)
+            connection: connection,
+            qdskConnection: qdskConnection)
             .ignoresSafeArea()
             .overlay(alignment: .topLeading) {
                 // Deliberately stateless-looking: a small dot, no text, no hit
@@ -124,7 +185,7 @@ struct ContentView: View {
                 // window's own title bar, and the full status is one tap away in
                 // the settings sheet.
                 Circle()
-                    .fill(connectionState.color)
+                    .fill(sessionColor)
                     .frame(width: 8, height: 8)
                     .overlay(
                         Circle().stroke(Color.black.opacity(0.35), lineWidth: 0.5)
@@ -160,7 +221,7 @@ struct ContentView: View {
                 RemotePanelHost(
                     destination: item,
                     channel: qdskChannel,
-                    stats: stats,
+                    stats: panelStats,
                     settings: $settings,
                     host: connectedHost,
                     connectedAt: connectedAt,
@@ -263,11 +324,6 @@ struct ContentView: View {
     }
 
     private func startConnection() {
-        if connection == nil {
-            connection = makeConnection()
-        }
-        guard let connection = connection else { return }
-
         let host = settings.host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !host.isEmpty else {
             connectionState = .failed("请先填服务器地址")
@@ -275,12 +331,33 @@ struct ContentView: View {
         }
 
         logLines.removeAll()
-        appendLog("连接 \(host):\(settings.port)")
+        appendLog("连接 \(host):\(settings.port)（\(settings.remoteProtocol.title)）")
 
         // Remember what was dialled, so the settings panel names the machine on
         // screen even if the user edits the address field mid-session.
         connectedHost = host
         connectedAt = nil
+        // Freeze the protocol now. The picker stays editable, and a live session
+        // must not change dialect underneath itself.
+        activeProtocol = settings.remoteProtocol
+        frameImage = nil
+        framebufferSize = .zero
+
+        switch activeProtocol {
+        case .vnc:
+            startVNC(host: host)
+        case .qdsk:
+            startQDSK(host: host)
+        }
+    }
+
+    private func startVNC(host: String) {
+        if connection == nil {
+            connection = makeConnection()
+        }
+        guard let connection = connection else { return }
+
+        connectionState = .connecting
         stats = RFBStats()
 
         let configuration = RFBConnection.Configuration(
@@ -290,18 +367,95 @@ struct ContentView: View {
         connection.connect(configuration)
     }
 
+    private func startQDSK(host: String) {
+        let channel = ensureQDSKConnection()
+
+        // The connection code is what the host shows on screen. It is six digits
+        // by design, but parsing accepts any decimal so a future longer code does
+        // not need a client update.
+        let trimmed = settings.password.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let code = UInt32(trimmed) else {
+            qdskState = .failed(trimmed.isEmpty
+                                ? "请填被控端显示的 6 位连接码"
+                                : "连接码必须是数字（被控端屏幕上那 6 位）")
+            return
+        }
+
+        qdskState = .connecting
+        qdskStats = QDSKStats()
+
+        channel.connect(QDSKConfiguration(host: host,
+                                          port: settings.port,
+                                          code: code))
+    }
+
+    /// Returns the QDSK connection, creating and wiring it on first use.
+    ///
+    /// Lazily created rather than in `onAppear` because a VNC-only user should
+    /// never pay for an object that would only ever sit idle.
+    private func ensureQDSKConnection() -> QDSKConnection {
+        if let existing = qdskConnection { return existing }
+
+        let channel = QDSKConnection()
+
+        channel.onStateChange = { [self] state in
+            // `QDSKConnection` hops to the main queue before calling.
+            self.qdskState = state
+            switch state {
+            case .failed(let message):
+                self.appendLog("连接失败：\(message)")
+                self.connectedAt = nil
+            case .idle:
+                self.frameImage = nil
+                self.framebufferSize = .zero
+                self.connectedAt = nil
+                self.qdskStats = QDSKStats()
+                self.destination = nil
+            case .connected:
+                if self.connectedAt == nil { self.connectedAt = Date() }
+            default:
+                break
+            }
+        }
+
+        channel.onStats = { [self] snapshot in
+            self.qdskStats = snapshot
+        }
+
+        channel.onFrame = { [self] image in
+            self.frameImage = image
+        }
+
+        channel.onDesktopSize = { [self] width, height in
+            self.framebufferSize = CGSize(width: width, height: height)
+        }
+
+        channel.onLog = { [self] message in
+            self.appendLog(message)
+        }
+
+        qdskConnection = channel
+        return channel
+    }
+
     private func stopConnection() {
         connection?.disconnect()
+        qdskConnection?.disconnect()
         connectionState = .idle
+        qdskState = .idle
         frameImage = nil
         framebufferSize = .zero
         connectedAt = nil
         stats = RFBStats()
+        qdskStats = QDSKStats()
     }
 
     /// Push the local pasteboard to the host. This is the entry point that was
     /// missing: `sendClientCutText` existed since the first version but nothing
     /// in the UI ever called it.
+    ///
+    /// QDSK has a real text channel, so a direct session gets the text verbatim
+    /// instead of going through the VNC cut-text path.
     private func sendClipboardToHost() {
         let text = UIPasteboard.general.string ?? ""
         guard !text.isEmpty else {
@@ -309,7 +463,18 @@ struct ContentView: View {
             showClipboardToast("本机剪贴板是空的")
             return
         }
-        connection?.sendClientCutText(text)
+
+        if activeProtocol == .qdsk, let channel = qdskConnection {
+            guard channel.capabilityState.grants(.unicodeText) else {
+                appendLog("被控端没有开启文本注入能力，剪贴板未发送")
+                showClipboardToast("被控端未开启文本注入")
+                return
+            }
+            channel.sendText(text)
+        } else {
+            connection?.sendClientCutText(text)
+        }
+
         appendLog("已发送本机剪贴板到远端（\(text.count) 字）")
         showClipboardToast("已发送剪贴板")
     }
@@ -352,6 +517,20 @@ private extension RFBConnectionState {
     }
 }
 
+/// Same palette as the RFB states, kept separate rather than mapped across: a
+/// mapping function would have to invent a case for `.handshaking`'s detail
+/// string, and inventing is how the two dots end up disagreeing.
+private extension QDSKConnectionState {
+    var color: Color {
+        switch self {
+        case .idle: return .gray
+        case .connecting, .handshaking: return .orange
+        case .connected: return .green
+        case .failed: return .red
+        }
+    }
+}
+
 // MARK: - UIKit bridge
 
 /// Wraps `FramebufferView` so SwiftUI can host it.
@@ -365,33 +544,79 @@ private struct FramebufferRepresentable: UIViewRepresentable {
     var framebufferSize: CGSize
     var twoFingerTapIsRightClick: Bool
     var connection: RFBConnection?
+    /// The direct-protocol connection, or nil for a VNC session.
+    ///
+    /// Both are optional and exactly one is live. They are not merged behind a
+    /// protocol because their input APIs differ in kind (keysyms vs Windows
+    /// virtual keys, absolute-only vs also-relative pointer moves) and a common
+    /// denominator would silently drop the buttons and wheel this client needs.
+    var qdskConnection: QDSKConnection?
 
     func makeUIView(context: Context) -> FramebufferView {
         let view = FramebufferView(frame: .zero)
         view.placeholderText = "等待第一帧…"
-
-        // Route input straight to the connection. Both closures hop onto the
-        // connection's own queue internally, so they are safe to call from the
-        // main thread on every touch move.
-        //
-        // `self.` is spelled out because these closures escape: an escaping
-        // closure cannot reach a property implicitly. The struct is captured by
-        // value, which is harmless here -- the only thing read is the class
-        // reference, which is shared.
-        view.onPointer = { [self] mask, x, y in
-            self.connection?.sendPointerEvent(buttonMask: mask, x: x, y: y)
-        }
-        view.onKey = { [self] keysym, down in
-            self.connection?.sendKeyEvent(keysym: keysym, down: down)
-        }
-        view.onLocalSize = { _ in
-            // Nothing to do yet: the aspect-fit maths lives in the view. Hook
-            // kept because a future zoom/pan feature needs the viewport size.
-        }
+        installInputClosures(on: view)
         return view
     }
 
+    /// Points a `FramebufferView`'s input callbacks at the currently live
+    /// connection. Called from `makeUIView` and again from `updateUIView`,
+    /// because the first call alone would pin the closures to whichever
+    /// connection existed when the view was created.
+    ///
+    /// `self.` is spelled out because these closures escape: an escaping closure
+    /// cannot reach a property implicitly. The struct is captured by value,
+    /// which is harmless -- the only thing read is the class reference, which is
+    /// shared.
+    private func installInputClosures(on view: FramebufferView) {
+        // Route input to whichever connection is live. Both closures hop onto
+        // their connection's own queue internally, so they are safe to call from
+        // the main thread on every touch move.
+        view.onPointer = { [self] mask, x, y in
+            // Gate on the *active* protocol, not just on the connection being
+            // non-nil. `qdskConnection` is created once and never torn down, so a
+            // `if let` here would keep routing input into a finished QDSK socket
+            // after the user switches back to VNC — VNC would receive nothing and
+            // the taps would vanish.
+            if self.activeProtocol == .qdsk, let qdsk = self.qdskConnection {
+                qdsk.sendPointer(buttonMask: mask, x: x, y: y)
+            } else {
+                self.connection?.sendPointerEvent(buttonMask: mask, x: x, y: y)
+            }
+        }
+        view.onKey = { [self] keysym, down in
+            if self.activeProtocol == .qdsk, let qdsk = self.qdskConnection {
+                qdsk.sendKey(keysym: keysym, down: down)
+            } else {
+                self.connection?.sendKeyEvent(keysym: keysym, down: down)
+            }
+        }
+        view.onLocalSize = { [self] size in
+            // `onLocalSize` fires from `layoutSubviews`, which UIKit can call on
+            // every layout pass — including inside a rotation animation. The
+            // connection coalesces by "last one wins" and only sends on a real
+            // change, so forwarding unconditionally is cheap.
+            //
+            // Only QDSK takes a viewport: RFB's geometry is the host's decision
+            // and there is no resize request in that protocol at all. Gated on
+            // the active protocol for the same reason as the pointer closure.
+            guard self.activeProtocol == .qdsk, let qdsk = self.qdskConnection else { return }
+            qdsk.updateViewport(width: size.width,
+                                height: size.height,
+                                scale: UIScreen.main.scale)
+        }
+    }
+
     func updateUIView(_ uiView: FramebufferView, context: Context) {
+        // Re-install the input closures on every body pass.
+        //
+        // `makeUIView` is called ONCE, so the closures it installs capture a
+        // snapshot of this struct from that moment. A session that starts
+        // afterwards leaves those captures pointing at the old `nil` connection,
+        // and input silently goes nowhere. Reassigning here is what keeps them
+        // pointing at the live one.
+        installInputClosures(on: uiView)
+
         uiView.twoFingerTapIsRightClick = twoFingerTapIsRightClick
         // Order matters: the size decides the layout, the image fills it.
         if uiView.framebufferSize != framebufferSize {

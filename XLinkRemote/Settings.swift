@@ -25,6 +25,45 @@ import Security
 
 // MARK: - Settings model
 
+/// Which protocol a session speaks.
+///
+/// The two ports belong to two different servers on the same machine: VNC is
+/// `qdesk-rfb.exe` and QDSK is `qdesk.exe`. They are not two modes of one
+/// server, which is why this is a user-visible choice and not auto-detected —
+/// pointing either client at the other's port fails in a way that looks like a
+/// network fault.
+enum RemoteProtocol: String, CaseIterable, Identifiable {
+    case vnc
+    case qdsk
+
+    var id: String { return rawValue }
+
+    var title: String {
+        switch self {
+        case .vnc: return "VNC 兼容"
+        case .qdsk: return "直连（完整功能）"
+        }
+    }
+
+    /// Explanation shown under the picker. Worth the space: the difference is
+    /// the whole reason the three panels exist.
+    var detail: String {
+        switch self {
+        case .vnc:
+            return "走 VNC 协议，画面和鼠标键盘可用；电源、文件、终端三个面板会显示为不可用。"
+        case .qdsk:
+            return "走原生 QDSK 协议，画面、鼠标键盘、电源、文件传输和终端都可以用。"
+        }
+    }
+
+    var defaultPort: UInt16 {
+        switch self {
+        case .vnc: return 5900
+        case .qdsk: return 47891
+        }
+    }
+}
+
 /// Connection settings shared between the UI and the connection object.
 ///
 /// `Equatable` is not decoration: `ContentView` persists on
@@ -36,6 +75,9 @@ struct AppSettings: Equatable {
     var port: UInt16
     var password: String
     var rememberPassword: Bool
+    /// Which protocol to speak. Defaults to QDSK because that is the one with
+    /// every feature; VNC stays available for an older host.
+    var remoteProtocol: RemoteProtocol
     /// Preferred behaviour for a two-finger tap. Kept as a stored property rather
     /// than a global so it survives app restarts with the rest of the settings.
     var twoFingerTapIsRightClick: Bool
@@ -46,13 +88,14 @@ struct AppSettings: Equatable {
     var syncClipboardFromHost: Bool
 
     static let defaultHost = ""
-    static let defaultPort: UInt16 = 5900
+    static let defaultPort: UInt16 = 47891
 
     static func makeDefault() -> AppSettings {
         return AppSettings(host: defaultHost,
                            port: defaultPort,
                            password: "",
                            rememberPassword: false,
+                           remoteProtocol: .qdsk,
                            twoFingerTapIsRightClick: true,
                            syncClipboardFromHost: true)
     }
@@ -71,6 +114,7 @@ enum SettingsStore {
     private static let rememberKey = "xlink.rememberPassword"
     private static let twoFingerKey = "xlink.twoFingerRightClick"
     private static let syncClipboardKey = "xlink.syncClipboardFromHost"
+    private static let protocolKey = "xlink.remoteProtocol"
 
     // Keychain coordinates for the optional saved password.
     private static let keychainService = "com.example.xlinkremote.password"
@@ -88,6 +132,14 @@ enum SettingsStore {
             settings.port = UInt16(storedPort)
         }
         settings.rememberPassword = defaults.bool(forKey: rememberKey)
+        // Absent means "never chosen", and the default is QDSK. Falling back to
+        // VNC would have been the conservative choice, but it would also have
+        // silently downgraded every existing install to the protocol whose
+        // three panels do not work.
+        if let raw = defaults.string(forKey: protocolKey),
+           let chosen = RemoteProtocol(rawValue: raw) {
+            settings.remoteProtocol = chosen
+        }
         // `bool(forKey:)` returns false when absent, which matches the default.
         // The two-finger preference defaults to TRUE, so it needs a marker to
         // distinguish "never set" from "explicitly turned off".
@@ -113,6 +165,7 @@ enum SettingsStore {
         defaults.set(settings.rememberPassword, forKey: rememberKey)
         defaults.set(settings.twoFingerTapIsRightClick, forKey: twoFingerKey)
         defaults.set(settings.syncClipboardFromHost, forKey: syncClipboardKey)
+        defaults.set(settings.remoteProtocol.rawValue, forKey: protocolKey)
 
         if settings.rememberPassword {
             savePassword(settings.password)

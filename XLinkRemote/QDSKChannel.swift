@@ -233,10 +233,10 @@ enum QDSKSendResult: Equatable {
 
 /// Everything the panels need from a transport, and nothing else.
 ///
-/// Deliberately narrow: four members. A future QDSK session implements them by
-/// handing frames to its `NWConnection`; the panels never learn that
-/// `NWConnection` exists. Implementations may be called from any thread; the
-/// bytes are handed off synchronously and buffered by the transport.
+/// Deliberately narrow. A QDSK session implements them by handing frames to its
+/// `NWConnection`; the panels never learn that `NWConnection` exists.
+/// Implementations may be called from any thread; the bytes are handed off
+/// synchronously and buffered by the transport.
 protocol QDSKChannel: AnyObject {
 
     /// Which protocol the session is speaking.
@@ -259,6 +259,22 @@ protocol QDSKChannel: AnyObject {
     /// Shared across panels on purpose: replies are correlated by `reqId`
     /// alone, so two panels handing out the same number would misroute a reply.
     func makeRequestID() -> UInt32
+
+    /// Registers a sink for inbound `FT_CTRL` bodies.
+    ///
+    /// Inbound dispatch is a subscription rather than a `receive(_:)` call on
+    /// the panel's session object: the transport does not know about
+    /// `ObservableObject`s, and the panel is the one that must hop to the main
+    /// actor before mutating. Panels register in their `init`, so a channel can
+    /// hold at most one handler per channel type — that is the real constraint
+    /// here, and it matches how the sheets work (one panel open at a time).
+    func setControlHandler(_ handler: ((QDSKControlMessage) -> Void)?)
+
+    /// Registers a sink for inbound `FT_FILE` bodies.
+    func setFileHandler(_ handler: ((QDSKFileFrame) -> Void)?)
+
+    /// Registers a sink for inbound `FT_TERM` bodies.
+    func setTermHandler(_ handler: ((QDSKTermFrame) -> Void)?)
 }
 
 // MARK: - Capability state → availability
@@ -278,6 +294,17 @@ extension QDSKChannel {
         case .unknown:
             // A native session that never received a caps frame is in the same
             // position as one that received an empty bitmap: nothing is granted.
+            //
+            // Deliberately stricter than the Android client, which uses a second
+            // predicate (`caps != -1 && (caps & cap) == 0`) in the panels that are
+            // "worth trying once" — power, mainly — so an old host that never
+            // sends caps can still be asked. We do not copy that: our host always
+            // answers FT_CAPS immediately after FT_ACK (`session.cpp`, the
+            // `capDropped_` path exists precisely because it is mandatory), so
+            // `.unknown` here really does mean the handshake did not finish, and
+            // firing a control frame into that state would fail anyway. If a
+            // non-QDSK host ever needs to be supported, this is the branch to
+            // revisit.
             return .unavailable(.capabilityNotGranted(feature))
         case .negotiated:
             if capabilityState.grants(feature.capability) {
@@ -359,4 +386,12 @@ final class UnavailableChannel: QDSKChannel {
         if counter == 0 { counter = 1 }
         return value
     }
+
+    // No frames ever arrive in VNC mode, so every registration is accepted and
+    // dropped. A panel that registers here keeps its initial "never heard from
+    // the host" state, which is exactly right: its `availability` already says
+    // why it cannot work.
+    func setControlHandler(_ handler: ((QDSKControlMessage) -> Void)?) {}
+    func setFileHandler(_ handler: ((QDSKFileFrame) -> Void)?) {}
+    func setTermHandler(_ handler: ((QDSKTermFrame) -> Void)?) {}
 }
