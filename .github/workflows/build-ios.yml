@@ -170,6 +170,33 @@ jobs:
           ls -lh XLinkRemote.ipa
           unzip -l XLinkRemote.ipa | head -30
 
+      # Artifacts need an authenticated download: an anonymous GET of
+      # /actions/artifacts/<id>/zip answers 401 even on a public repository.
+      # That makes the IPA unreachable from a machine without a token, which is
+      # exactly the machine that has to hand the .ipa to Sideloadly.
+      #
+      # A branch is readable over raw.githubusercontent.com without any
+      # credentials, so the same trick as the ci-logs branch applies here: push
+      # the built IPA to an orphan `ipa` branch and let anyone fetch it by URL.
+      # The branch is force-pushed, so it always holds one file and never grows.
+      - name: Publish the IPA to the ipa branch
+        run: |
+          set -euo pipefail
+          ls -lh XLinkRemote.ipa
+          git config user.name  "ci-bot"
+          git config user.email "ci-bot@users.noreply.github.com"
+          git checkout --orphan ipa-tmp 2>/dev/null || git checkout ipa-tmp
+          git rm -rf . --quiet 2>/dev/null || true
+          cp XLinkRemote.ipa ipa.ipa
+          # Record what the binary was built from: an IPA with no provenance is
+          # impossible to match against a commit once a few builds have landed.
+          printf 'commit=%s\nrun=%s\nbuilt=%s\n' \
+            "$GITHUB_SHA" "$GITHUB_RUN_ID" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > BUILD.txt
+          sha256sum ipa.ipa >> BUILD.txt
+          git add -f ipa.ipa BUILD.txt
+          git commit -m "ipa: unsigned build of $GITHUB_SHA"
+          git push --force origin HEAD:ipa
+
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
