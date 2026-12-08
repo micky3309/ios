@@ -88,6 +88,50 @@ enum QDSKUnavailableReason: Equatable {
 
     /// Something the channel was told and wants to pass through verbatim.
     case other(String)
+
+    /// A full sentence. Used as the body of a panel's placeholder, so it has to
+    /// stand alone without a heading above it.
+    ///
+    /// This lives on the reason rather than on `QDSKFeatureAvailability`
+    /// because most call sites hold the reason, not the availability: a panel
+    /// checks availability once up front, then keeps working with whatever
+    /// reason came back (a transfer that failed midway has a reason, not an
+    /// availability). Putting the text here means those sites do not have to
+    /// rewrap the reason in an availability just to format it.
+    var message: String {
+        switch self {
+        case .vncCompatibilityMode:
+            return "这个功能需要手机端 App 直接连接被控端，"
+                + "当前是 VNC 兼容模式，连的是被控端的 VNC 服务，"
+                + "两边协议不同，所以这一页现在只能看不能操作。"
+        case .notConnected:
+            return "还没有连上被控端。连上之后再打开这一页。"
+        case .capabilityNotGranted(let feature):
+            return "被控端没有开启「\(feature.title)」，"
+                + "在它那台电脑的设置里打开之后重新连接就会生效。"
+        case .busy(let why):
+            return why
+        case .other(let text):
+            return text
+        }
+    }
+
+    /// One short line for a row's trailing label. The long text above goes in
+    /// the footer; a row cannot hold a paragraph.
+    var shortLabel: String {
+        switch self {
+        case .vncCompatibilityMode:
+            return "当前模式不支持"
+        case .notConnected:
+            return "未连接"
+        case .capabilityNotGranted:
+            return "未开启"
+        case .busy:
+            return "占用中"
+        case .other:
+            return "不可用"
+        }
+    }
 }
 
 /// The answer a panel gets before it does anything.
@@ -101,50 +145,31 @@ enum QDSKFeatureAvailability: Equatable {
         return false
     }
 
-    /// A full sentence. Used as the body of the panel's placeholder, so it has
-    /// to stand alone without a heading above it.
+    /// The reason behind an unavailable answer, or `nil` when it is available.
+    /// Lets a caller that only needs the text go straight to `reason.message`.
+    var reason: QDSKUnavailableReason? {
+        if case .unavailable(let reason) = self { return reason }
+        return nil
+    }
+
+    /// A full sentence. Forwards to the reason; the available case needs its
+    /// own wording because there is no reason to ask.
     var message: String {
         switch self {
         case .available:
             return "可以使用。"
         case .unavailable(let reason):
-            switch reason {
-            case .vncCompatibilityMode:
-                return "这个功能需要手机端 App 直接连接被控端，"
-                    + "当前是 VNC 兼容模式，连的是被控端的 VNC 服务，"
-                    + "两边协议不同，所以这一页现在只能看不能操作。"
-            case .notConnected:
-                return "还没有连上被控端。连上之后再打开这一页。"
-            case .capabilityNotGranted(let feature):
-                return "被控端没有开启「\(feature.title)」，"
-                    + "在它那台电脑的设置里打开之后重新连接就会生效。"
-            case .busy(let why):
-                return why
-            case .other(let text):
-                return text
-            }
+            return reason.message
         }
     }
 
-    /// One short line for a row's trailing label. The long text above goes in
-    /// the footer; a row cannot hold a paragraph.
+    /// One short line for a row's trailing label.
     var shortLabel: String {
         switch self {
         case .available:
             return "可用"
         case .unavailable(let reason):
-            switch reason {
-            case .vncCompatibilityMode:
-                return "当前模式不支持"
-            case .notConnected:
-                return "未连接"
-            case .capabilityNotGranted:
-                return "未开启"
-            case .busy:
-                return "占用中"
-            case .other:
-                return "不可用"
-            }
+            return reason.shortLabel
         }
     }
 }

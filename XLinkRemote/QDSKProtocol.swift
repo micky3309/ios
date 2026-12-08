@@ -902,7 +902,7 @@ extension QDSK {
         body.u32(0)
         body.u64(0)
         body.raw(reason.data(using: .utf8) ?? Data())
-        return frame(type: .file, sequence: xid, body: body)
+        return frame(type: .file, sequence: xid, body: body.data)
     }
 
     /// `kFileList` request. `page` starts at 0; an empty `path` asks for the
