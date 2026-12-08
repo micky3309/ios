@@ -74,11 +74,42 @@ struct UnavailablePlaceholder: View {
     /// Short bullet list of what the feature does, shown greyed as a preview of
     /// the real panel. Keeps the sheet from being a single lonely paragraph.
     let capabilities: [String]
-    /// Optional single next step, e.g. "断开后用直连模式重连".
-    let actionHint: String?
     /// Optional action button.
     var actionTitle: String?
     var action: (() -> Void)?
+
+    /// The single next step, derived from *why* the feature is unavailable.
+    ///
+    /// This used to be a caller-supplied string, and all three panels passed
+    /// the same VNC sentence unconditionally. A host that supports `kCapCtrl`
+    /// but has `remote_allow_power` off therefore showed the correct reason in
+    /// `explanation` ("被控端没有开启「电源操作」…") directly above a wrong next
+    /// step ("现在连的是 VNC 兼容通道"), and the user was sent to fix the
+    /// connection mode instead of the permission. Deriving it here makes the two
+    /// halves impossible to contradict, and new reasons get a hint for free.
+    var actionHint: String? {
+        // Unwrapped first rather than switching over the optional: matching
+        // enum cases directly against an `Optional` relies on implicit promotion
+        // and reads worse than just asking for the reason.
+        guard let reason = availability.reason else { return nil }
+        switch reason {
+        case .vncCompatibilityMode:
+            return "断开当前连接，改用直连（QDSK）模式重新连接，"
+                + "这一页就会变成可操作的状态。"
+        case .notConnected:
+            return "先连上被控端，再回到这一页。"
+        case .capabilityNotGranted:
+            return "在被控端那台电脑的设置里打开该权限，然后重新连接。"
+        case .busy:
+            // `busy` already carries a full explanation from whoever set it,
+            // so a second sentence would only repeat it.
+            return nil
+        case .other:
+            // Nothing more specific can be said than what the channel passed
+            // through as `explanation`; inventing a next step would be a guess.
+            return nil
+        }
+    }
 
     var body: some View {
         ScrollView {

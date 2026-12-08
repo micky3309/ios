@@ -208,6 +208,8 @@ enum QDSK {
             return "被控端正忙，稍后再试"
         case QDSKErrorCode.badArguments.rawValue:
             return "参数不合法"
+        case QDSKErrorCode.tooLate.rawValue:
+            return "操作已经无法取消"
         default:
             return "被控端返回了错误码 \(code)"
         }
@@ -737,6 +739,13 @@ enum QDSKErrorCode: Int32 {
     case failed = -3
     case busy = -4
     case badArguments = -5
+    /// `kCtrlErrTooLate` (`common.h`): the host understood the cancel but the
+    /// operation had already gone past the point where it could be stopped. Only
+    /// a cancel can produce this. It exists so the client can say "too late"
+    /// instead of a generic failure, because the user is otherwise certain the
+    /// shutdown was called off. A host old enough not to know this code simply
+    /// never sends it.
+    case tooLate = -6
 }
 
 // MARK: - Little-endian writer

@@ -56,8 +56,10 @@ struct QDSKTransfer: Equatable {
     enum State: Equatable {
         case preparing
         case running
+        /// Every byte is on the wire, close sent, host reply still outstanding.
         case finishing
-        /// Every byte was acked by the host and the close was sent.
+        /// The host confirmed: a pull whose digest matched, or a push whose
+        /// close echo came back after its own verification.
         case completed
         case cancelled
         case failed(String)
@@ -74,8 +76,14 @@ struct QDSKTransfer: Equatable {
     /// Total bytes, known from `FileOpenRsp.size` (pull) or the local file's
     /// size (push). Zero until the open reply arrives.
     var totalBytes: UInt64 = 0
-    /// Bytes the *host* has confirmed. For a pull this is our own written
-    /// offset; for a push it is `ackedChunks * chunkSize`, clamped to the total.
+    /// Bytes the *host* has confirmed. For a push this is
+    /// `ackedChunks * chunkSize`, clamped to the total.
+    ///
+    /// For a pull it is the **write** cursor: the high-water mark of
+    /// `offset + tail.count` over everything we have put on disk. It is not a
+    /// byte count of frames received — with an 8-chunk window those are two
+    /// different numbers (`common.h:406-411`), and conflating them is what
+    /// makes an out-of-order chunk land at the wrong place in the file.
     var doneBytes: UInt64 = 0
 
     /// Chunks sent but not yet acked. Never allowed to exceed
@@ -85,6 +93,9 @@ struct QDSKTransfer: Equatable {
     var chunkSize: Int = QDSK.fileMaxChunk
     var chunkCount: UInt32 = 0
     var nextChunk: UInt32 = 0
+    /// The ack cursor. On a push it is how many chunks the host has confirmed;
+    /// on a pull it is the highest `sequence` we have acknowledged, which is the
+    /// *arrival* order and deliberately separate from `doneBytes`.
     var ackedChunks: UInt32 = 0
 
     var xid: UInt32 = 0
@@ -383,10 +394,15 @@ final class QDSKFileSession: ObservableObject {
         startTransferTimeout(seconds: 20)
     }
 
-    /// A pull chunk: append it, advance the write cursor, ack it.
+    /// A pull chunk: write it at its own offset, advance the write cursor, ack.
     ///
-    /// The host may emit seq N+1 before N has been written here, so the ack is
-    /// driven by what has actually been flushed to disk, not by what arrived.
+    /// `seek(toOffset:)`, not `seekToEnd()`. The host is allowed to emit seq N+1
+    /// before N has been written here (`common.h:406-411`), so position on the
+    /// wire and position in the file are two different things. Appending would
+    /// lay block N+1 down at block N's offset and shift the whole tail of the
+    /// file by one chunk — same size, corrupt content. Writing at `frame.offset`
+    /// also makes a retransmitted or duplicated chunk a harmless rewrite of
+    /// bytes that are already correct.
     private func handleData(_ frame: QDSKFileFrame) {
         guard var active = transfer, frame.xid == active.xid else { return }
         guard active.direction == .download else { return }
@@ -398,25 +414,60 @@ final class QDSKFileSession: ObservableObject {
 
         guard !frame.tail.isEmpty else { return }
 
+        // A chunk that lands past the declared size is not a reordering problem
+        // -- the host promised a length and this frame would write beyond it. The
+        // file could only be trusted after truncating, and a transfer that needs
+        // truncating is a transfer that failed; say so instead of finishing with
+        // a file whose digest will not match anyway.
+        //
+        // The end is computed with `addingReportingOverflow` on purpose: `offset`
+        // comes off the wire unchecked, and a plain `offset + count` traps on
+        // overflow, which would turn one garbled header into a crash instead of
+        // one failed transfer.
+        let chunkBytes = UInt64(frame.tail.count)
+        let (written, overflowed) = frame.offset.addingReportingOverflow(chunkBytes)
+        if overflowed || (active.totalBytes > 0 && written > active.totalBytes) {
+            cancel(reason: "收到的数据超出了文件声明的长度，下载已中止。")
+            return
+        }
+
         do {
             let file = try FileHandle(forWritingTo: handle)
             defer { try? file.close() }
-            try file.seekToEnd()
+            try file.seek(toOffset: frame.offset)
             try file.write(contentsOf: frame.tail)
         } catch {
             cancel(reason: "写入本地文件失败：\(error.localizedDescription)")
             return
         }
 
-        active.doneBytes += UInt64(frame.tail.count)
+        // Write cursor: where the file now has bytes. A chunk below the current
+        // mark is a duplicate and leaves the cursor alone; a chunk further out
+        // moves it. Taking the max rather than the last value is what makes
+        // out-of-order arrival converge instead of regress. (`written` is the
+        // checked `offset + count` from above, not a fresh unchecked add.)
+        if written > active.doneBytes {
+            active.doneBytes = written
+        }
         if active.doneBytes > active.totalBytes, active.totalBytes > 0 {
             active.doneBytes = active.totalBytes
         }
+
+        // Ack cursor: arrival order, which is what `kFileAck` describes on the
+        // wire (`file_xfer.cpp:1309-1325`). It is deliberately NOT the write
+        // cursor above -- a chunk that lands out of order still arrived, and
+        // the host's window is released by arrivals, not by disk order. Kept as
+        // a high-water mark so a duplicate cannot walk it backwards.
+        if frame.sequence &+ 1 > active.ackedChunks {
+            active.ackedChunks = frame.sequence &+ 1
+        }
+        let ackSequence = frame.sequence
+
         transfer = active
 
         // Ack every chunk immediately. The host stalls at an 8-chunk window, so
         // a lazy ack throttles the transfer to the ack rate.
-        let ack = QDSK.fileAckFrame(xid: frame.xid, sequence: frame.sequence)
+        let ack = QDSK.fileAckFrame(xid: frame.xid, sequence: ackSequence)
         _ = channel.send(ack, for: .file)
         startTransferTimeout(seconds: 20)
     }
@@ -501,6 +552,16 @@ final class QDSKFileSession: ObservableObject {
     private func handleAck(_ frame: QDSKFileFrame) {
         guard var active = transfer, frame.xid == active.xid else { return }
 
+        // Acks belong to a push only: the host sends `kFileAck` from its receive
+        // loop (file_xfer.cpp:937) and never while serving a pull, so an ack
+        // arriving during a download is a stray from an earlier transfer that
+        // happened to reuse the xid. Without this guard it would recompute
+        // `doneBytes` from `ackedChunks * chunkSize` -- clobbering the write
+        // cursor the download path just set -- and, because a download starts
+        // with `chunkCount == 0`, fall straight through to `finishUpload()`,
+        // which would send a close frame for a file that was never uploaded.
+        guard active.direction == .upload else { return }
+
         // `kFileAck` is cumulative: "everything up to and including seq".
         let acked = frame.sequence &+ 1
         guard acked > active.ackedChunks else { return }
@@ -535,6 +596,15 @@ final class QDSKFileSession: ObservableObject {
         guard var active = transfer, let source = active.localURL else { return }
         guard active.state != .finishing else { return }
 
+        // Every byte is acked, which is progress, not success: the host has not
+        // verified anything yet. `kFileAck` only means "written to the OS
+        // cache" (file_xfer.cpp:932-936); the digest memcmp and
+        // FlushFileBuffers happen on the host's own thread after this close
+        // arrives (file_xfer.cpp:945-1015) and can still answer `kFileError`.
+        // Reporting `.completed` here used to mean the user saw "完成" for the
+        // length of a round trip and then watched it flip to "失败" -- and if
+        // the sheet was dismissed in between, all they remembered was the tick.
+        // Wait for the echo instead; `handleClose` owns the transition.
         active.state = .finishing
         transfer = active
 
@@ -545,28 +615,32 @@ final class QDSKFileSession: ObservableObject {
                                              digest: digest)
         switch channel.send(closeFrame, for: .file) {
         case .sent:
-            active.state = .completed
-            active.doneBytes = active.totalBytes
-            transfer = active
-            statusText = "上传完成：\(active.name)"
+            // `startTransferTimeout`, not a second timer: this is the same
+            // "the host owes us a reply" wait every other step uses. Its expiry
+            // knows about `.finishing` and reports "未确认" rather than "已取消"
+            // -- see `startTransferTimeout` for why the abort is deliberately
+            // not sent once the close is already out.
+            statusText = "上传完成，等待被控端校验：\(active.name)"
             statusIsError = false
-            clearTimeout()
-            discardStagedCopy(of: active)
+            startTransferTimeout(seconds: 20)
         case .wouldBlock:
             active.state = .failed("收尾请求没有发出去，文件可能不完整。")
             transfer = active
             statusText = "上传收尾失败。"
             statusIsError = true
+            clearTimeout()
         case .unavailable(let reason):
             active.state = .failed(reason.message)
             transfer = active
             statusText = reason.message
             statusIsError = true
+            clearTimeout()
         case .disconnected:
             active.state = .failed("连接已断开。")
             transfer = active
             statusText = "连接已断开。"
             statusIsError = true
+            clearTimeout()
         }
     }
 
@@ -577,20 +651,83 @@ final class QDSKFileSession: ObservableObject {
 
         switch active.direction {
         case .download:
-            // The host closes a pull once it has written every byte. Verify
-            // what we have against what it promised before calling it done.
+            // A close that lands after this transfer was cancelled or timed out
+            // is a leftover from the host's side finishing anyway; the local
+            // file is already gone, so re-deciding the outcome here would only
+            // overwrite the message the user is reading with a stranger one.
+            guard !active.isTerminal else { return }
+            // The host closes a pull once it has written every byte. Two things
+            // have to hold before the file is handed to the user: the length it
+            // promised, and the SHA-256 it computed over the whole file.
+            //
+            // The length alone is not enough. With an 8-chunk window a misordered
+            // write leaves a full-length file with a shifted tail -- exactly the
+            // shape a byte counter cannot see, and exactly the file the user
+            // then opens, sees garbage in and blames us for. The host hashes the
+            // bytes it sends (file_xfer.cpp:857, 868-900) and puts all 32 of them
+            // in this frame's tail; using them is the whole point of the field.
             active.state = .completed
+            var unverified: String?
+
             if active.totalBytes > 0, active.doneBytes < active.totalBytes {
                 active.state = .failed("文件可能不完整：收到 "
                                        + "\(QDSKFormat.bytes(active.doneBytes))／"
                                        + "\(QDSKFormat.bytes(active.totalBytes))。")
+            } else if let url = active.localURL {
+                // `frame.tail` is everything past the 20-byte header, so on a
+                // close it is the digest and nothing else. A host from before
+                // the digest existed sends a shorter tail; do not fail a
+                // transfer over that, but do not claim a check either.
+                let expected = frame.tail
+                if expected.count < 32 {
+                    unverified = "下载完成，但被控端没有给摘要，无法校验文件是否完整：\(active.name)"
+                } else if let actual = Self.sha256Hex(of: url) {
+                    // Both sides are raw bytes: `sha256Hex` is a misnomer left
+                    // over from before the panel compared anything, it returns
+                    // the 32 bytes `QDSKSHA256.finalize()` produces. Wrapped in
+                    // `Data(...)` so this is a Data-to-Data compare rather than
+                    // Data-vs-SubSequence, matching how PowerPanel.swift:345
+                    // slices a tail.
+                    if actual != Data(expected.prefix(32)) {
+                        // Same rule the host applies to a bad push: a half file
+                        // is worse than no file (file_xfer.cpp:994-999). Delete
+                        // the copy so it cannot be opened or shared, and say why
+                        // -- `cancel` would be wrong here, because the host has
+                        // already finished its side and "已取消" would read as
+                        // the user's doing.
+                        try? FileManager.default.removeItem(at: url)
+                        active.state = .failed(
+                            "校验失败：收到的文件和被控端给出的 SHA-256 不一致，已删除。")
+                    }
+                } else {
+                    // The bytes are all here but cannot be read back to hash
+                    // them, so verification is impossible. Same decision as a
+                    // mismatch: do not hand over a file we cannot vouch for.
+                    try? FileManager.default.removeItem(at: url)
+                    active.state = .failed("无法读取下载的文件计算校验值，已删除。")
+                }
+            } else {
+                // No destination means nothing was written; `beginPullReceive`
+                // always sets one, so this is a lost-file case, not a success.
+                active.state = .failed("保存位置丢失，下载无法完成。")
             }
+
             if case .completed = active.state {
                 if let url = active.localURL {
                     registerDownload(url)
                 }
-                statusText = "下载完成：\(active.name)"
-                statusIsError = false
+                if let warning = unverified {
+                    // The file is kept -- the user asked for it and the host says
+                    // it sent it -- but the line must not read as green success
+                    // when nothing was checked. `statusIsError` is the only
+                    // severity channel this panel has, so the warning rides it
+                    // even though the transfer itself did not fail.
+                    statusText = warning
+                    statusIsError = true
+                } else {
+                    statusText = "下载完成，已校验：\(active.name)"
+                    statusIsError = false
+                }
             } else {
                 statusText = active.failureText ?? "下载失败。"
                 statusIsError = true
@@ -599,7 +736,14 @@ final class QDSKFileSession: ObservableObject {
             clearTimeout()
 
         case .upload:
-            // The host can also close an upload after verifying the digest.
+            // The host echoes `kFileClose` only after FlushFileBuffers and a
+            // digest memcmp both pass (file_xfer.cpp:945-1015); a mismatch comes
+            // back as `kFileError` instead and lands in `handleError`. So this
+            // echo, not the send returning, is the only evidence the file is
+            // actually on the host. A close that arrives while we were not
+            // waiting for one is a stale duplicate: ignore it rather than
+            // re-finishing a transfer whose staging copy is already gone.
+            guard active.state == .finishing else { return }
             active.state = .completed
             active.doneBytes = active.totalBytes
             transfer = active
@@ -648,8 +792,10 @@ final class QDSKFileSession: ObservableObject {
             return
         }
 
-        // Create the file up front so the write path is a plain append and a
-        // failure is detectable before any bytes move.
+        // Create the file up front so a failure is detectable before any bytes
+        // move. Chunks are then written at their own offsets, not appended
+        // (`handleData`), so this only has to exist -- it need not be empty by
+        // the time the first chunk lands.
         let created = FileManager.default.createFile(atPath: destination.path,
                                                      contents: nil,
                                                      attributes: nil)
@@ -759,6 +905,29 @@ final class QDSKFileSession: ObservableObject {
     private func cancel(reason: String) {
         guard var active = transfer, !active.isTerminal else { return }
 
+        // ================== DO NOT ABORT A TRANSFER WE ALREADY HANDED OVER ====
+        // `.finishing` means every byte is on the host and the close frame is
+        // already out; nothing is being streamed any more. `kFileError` here
+        // would tell the host to delete a file it may be seconds away from
+        // verifying, and the "取消" button and the sheet's `onDisappear` are
+        // both reachable in that window. `startTransferTimeout` guards this for
+        // the timeout path; without the same guard here the two disagree.
+        //
+        // The local state still has to stop waiting, because the sheet is going
+        // away either way -- but the sentence must not claim an abort that never
+        // happened, and it has to read correctly from both callers (the Cancel
+        // button and `onDisappear`).
+        if active.state == .finishing {
+            // `failTransfer` already does everything this path needs: it
+            // discards the staged copy (`direction == .upload`, always true
+            // here), sets `.failed`, and sends no `kFileError`. Reusing it keeps
+            // the two "stop waiting without aborting the host" paths identical
+            // instead of maintaining a second copy of the same five lines.
+            failTransfer("已经停止等待，但被控端可能已经收下这个文件；"
+                + "请到目标目录确认。")
+            return
+        }
+
         // Tell the host to throw its partial file away. Sending close here
         // would make it finalise and then fail the digest check.
         let errorFrame = QDSK.fileErrorFrame(xid: active.xid,
@@ -836,6 +1005,18 @@ final class QDSKFileSession: ObservableObject {
             guard slept, let self = self else { return }
             guard let active = self.transfer, !active.isTerminal else { return }
             self.transferTimeoutTask = nil
+            // A transfer that is only waiting for the host's verdict is not the
+            // user backing out: every byte is already there and the local copy
+            // has been hashed and sent. Reporting that as "已取消" would repeat
+            // the bug this state exists to fix, one word over -- so it is a
+            // failure with an honest "unknown" outcome. No `kFileError` either:
+            // the close is already out, and an abort arriving mid-verify makes
+            // the host throw away a file it may have just accepted.
+            if active.state == .finishing {
+                self.failTransfer("被控端 \(seconds) 秒没有确认校验结果，"
+                                  + "文件可能已经写入，请到目标目录确认。")
+                return
+            }
             self.cancel(reason: "被控端 \(seconds) 秒没有回应，传输已中止。")
         }
     }
@@ -1065,8 +1246,6 @@ struct FileTransferPanel: View {
                             "下载：点一下条目存到本机，之后可以分享出去。",
                             "上传：从「文件」里挑一个本地文件推到被控端。"
                         ],
-                        actionHint: "文件传输要手机端直连被控端才可用，"
-                            + "现在连的是 VNC 兼容通道，所以这一页先只做展示。",
                         actionTitle: nil,
                         action: nil)
                 }

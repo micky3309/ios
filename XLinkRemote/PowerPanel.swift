@@ -49,6 +49,10 @@ final class QDSKPowerSession: ObservableObject {
         /// The host accepted a shutdown/restart and is counting down.
         case countingDown(op: QDSKControlOp, secondsLeft: Int)
         /// Asked the host for its MAC; waiting for the 6-byte reply.
+        ///
+        /// Kept separate from `.awaitingReply` only because its timeout text is
+        /// different ("no MAC came back" vs "no answer came back"); both are
+        /// busy states waiting on one reply.
         case awaitingWakeHint
         /// The magic packet was handed to the host. Not "the machine woke".
         case wakeSent
@@ -81,6 +85,12 @@ final class QDSKPowerSession: ObservableObject {
     private let channel: QDSKChannel
     private var countdownTask: Task<Void, Never>?
     private var hintTimeoutTask: Task<Void, Never>?
+    /// Guards `lock` and `wakeOnLAN`, which have no countdown to fall back on.
+    /// Without it a single lost reply leaves `phase == .awaitingReply` forever,
+    /// `Phase.isBusy` stays true, and every button in the panel goes grey with
+    /// the status line stuck on "等待被控端确认…" -- recoverable only by closing
+    /// and reopening the sheet. See `startReplyTimeout()`.
+    private var replyTimeoutTask: Task<Void, Never>?
     private var pendingRequestID: UInt32 = 0
 
     /// Seconds requested from the host. Mirrors `PowerOptions::defaultDelaySec`
@@ -104,6 +114,7 @@ final class QDSKPowerSession: ObservableObject {
     deinit {
         countdownTask?.cancel()
         hintTimeoutTask?.cancel()
+        replyTimeoutTask?.cancel()
     }
 
     // MARK: Availability
@@ -130,6 +141,7 @@ final class QDSKPowerSession: ObservableObject {
         phase = .awaitingReply(op: .lock)
         statusText = "已请求锁屏，等待被控端确认…"
         statusIsError = false
+        startReplyTimeout()
     }
 
     /// Shutdown. The caller has already shown the confirmation dialog; this
@@ -167,7 +179,9 @@ final class QDSKPowerSession: ObservableObject {
         countdownTask?.cancel()
         countdownTask = nil
 
-        guard case .countingDown(let op, _) = phase else { return }
+        // The op inside the phase is not needed: both shutdown kinds cancel the
+        // same way, and the reply (not the request) decides what to tell the user.
+        guard case .countingDown = phase else { return }
 
         let requestID = channel.makeRequestID()
         let frame = QDSK.controlFrame(op: .cancelPower, requestID: requestID)
@@ -178,9 +192,19 @@ final class QDSKPowerSession: ObservableObject {
         // reassuring "已取消".
         switch result {
         case .sent:
-            phase = .idle
-            statusText = op == .powerOff ? "已取消关机。" : "已取消重启。"
+            // ================== DO NOT SAY "已取消" HERE ==================
+            // The bytes leaving this phone proves nothing about the host. If the
+            // kernel already committed the shutdown, `AbortSystemShutdownW` fails
+            // and the machine goes down anyway -- and this used to report that
+            // outcome as a green "已取消关机。" with no error flag, which is the
+            // one place in this app where the UI lies about something
+            // irreversible. So: wait for the host's actual verdict, with a
+            // timeout so a lost reply cannot wedge the panel in a busy state.
+            pendingRequestID = requestID
+            phase = .awaitingReply(op: .cancelPower)
+            statusText = "已发出取消请求，正在等待被控端确认…"
             statusIsError = false
+            startReplyTimeout()
         case .unavailable(let reason):
             phase = .failed(reason.message)
             statusText = "取消请求没能发出去，被控端可能仍然会按计划执行。"
@@ -237,6 +261,7 @@ final class QDSKPowerSession: ObservableObject {
         phase = .awaitingReply(op: .wakeOnLAN)
         statusText = "已请求被控端发送唤醒包…"
         statusIsError = false
+        startReplyTimeout()
     }
 
     // MARK: Reply intake
@@ -247,11 +272,21 @@ final class QDSKPowerSession: ObservableObject {
     /// ones it refuses (`power_rpc.cpp:16`), so a missing reply is a real fault
     /// rather than a policy quirk worth special-casing.
     func receive(_ message: QDSKControlMessage) {
-        // Only act on the reply we are actually waiting for. An unsolicited
-        // reply carries a request id we never issued.
-        if pendingRequestID != 0, message.requestID != pendingRequestID {
+        // Only a reply to the request we are actually waiting for may change
+        // state. When nothing is pending (`pendingRequestID == 0`) there is no
+        // request whose answer this could be, so it is somebody else's frame --
+        // a late reply, a duplicate, or a request issued by another component
+        // sharing this channel. Acting on one of those used to flip the panel to
+        // "已发送唤醒包" for a wake the user never asked for, so the guard is on
+        // "do we have a pending id", not just "does the id match".
+        guard pendingRequestID != 0, message.requestID == pendingRequestID else {
             return
         }
+
+        // The reply arrived: stop betting on a timeout for it. Whatever the
+        // fate of this request, it has now been answered.
+        replyTimeoutTask?.cancel()
+        replyTimeoutTask = nil
 
         if message.isError {
             let code = message.errorCode
@@ -259,6 +294,14 @@ final class QDSKPowerSession: ObservableObject {
             // `remote_allow_power` policy is off, not that anything failed.
             if code == QDSKErrorCode.denied.rawValue, message.op.isShutdownKind {
                 fail("被控端没有开启远程关机权限。要在那台电脑的设置里打开之后才能用。")
+                return
+            }
+            // kCtrlErrTooLate on a cancel is the important one: the machine is
+            // already going down and no amount of retrying changes that. Say it
+            // in those words instead of a bare error code, because the user is
+            // about to believe the opposite.
+            if code == QDSKErrorCode.tooLate.rawValue, message.op == .cancelPower {
+                fail("取消得太晚了：被控端已经进入关机流程，无法再取消。")
                 return
             }
             fail(QDSK.errorText(code))
@@ -277,6 +320,13 @@ final class QDSKPowerSession: ObservableObject {
             // its timer. Do not restart the local countdown — the two would
             // drift apart and the client would promise a different moment than
             // the host acts on.
+            //
+            // The request is answered, so its id is retired here. Leaving it set
+            // would keep `pendingRequestID != 0` while the phase is no longer
+            // waiting for anything, which is exactly the "idle but still matching
+            // a stale reply" state the guard at the top of this function is meant
+            // to rule out.
+            pendingRequestID = 0
             statusText = message.op == .powerOff
                 ? "被控端已接受关机请求，正在倒计时。"
                 : "被控端已接受重启请求，正在倒计时。"
@@ -309,12 +359,21 @@ final class QDSKPowerSession: ObservableObject {
             statusIsError = false
 
         case .cancelPower:
+            // Only reachable when this session really sent the cancel and the
+            // host really answered success -- `cancelPending()` now waits for
+            // this frame instead of trusting the write. So the sentence is a
+            // statement about the host, not about the phone's send buffer.
             pendingRequestID = 0
             phase = .idle
             statusText = "被控端已取消计划中的操作。"
             statusIsError = false
 
         case .ping, .info:
+            // Unreachable through this panel: neither is ever sent from here, so
+            // neither ever sets `pendingRequestID`, and the guard at the top of
+            // this function rejects their replies. Kept because the switch has
+            // to cover every op; clearing `pendingRequestID` is harmless if a
+            // future caller does wait on one of them.
             pendingRequestID = 0
             phase = .idle
         }
@@ -347,6 +406,16 @@ final class QDSKPowerSession: ObservableObject {
 
     private func finishCountdown(op: QDSKControlOp) {
         countdownTask = nil
+        // A cancel may have raced the last tick: `cancelPending()` stops this
+        // task, but a tick that already passed its cancellation check can still
+        // arrive here. If we are now waiting on the host's cancel verdict, that
+        // verdict is the truth about whether the machine is going down, so leave
+        // the phase alone instead of overwriting it with "倒计时结束".
+        if case .awaitingReply(let awaiting) = phase,
+           awaiting == .cancelPower,
+           pendingRequestID != 0 {
+            return
+        }
         phase = .idle
         statusText = op == .powerOff
             ? "倒计时结束，被控端应当已经关机。画面断开是正常的。"
@@ -362,6 +431,28 @@ final class QDSKPowerSession: ObservableObject {
             guard case .awaitingWakeHint = self.phase else { return }
             self.hintTimeoutTask = nil
             self.fail("被控端没有回应网卡地址。可能是版本较旧，可以在下面手动填写。")
+        }
+    }
+
+    /// Bounds the wait for `lock` and `wakeOnLAN`, which unlike shutdown have no
+    /// countdown to end the busy state on their own.
+    ///
+    /// Six seconds matches the wake-hint timeout and the host's own `kCtrlInfo`
+    /// latency budget on a LAN; a reply that takes longer than that is not
+    /// coming. The failure has to be explicit rather than just not-busy, because
+    /// the user's request ("lock the machine") came back unconfirmed and they
+    /// should not walk away assuming it worked.
+    private func startReplyTimeout() {
+        replyTimeoutTask?.cancel()
+        replyTimeoutTask = Task { @MainActor [weak self] in
+            let slept = await QDSKPowerSession.sleep(seconds: 6)
+            guard slept, let self = self else { return }
+            // Only a still-pending `.awaitingReply` is ours; a reply may have
+            // arrived and moved the phase on while we slept.
+            guard case .awaitingReply(let op) = self.phase else { return }
+            self.replyTimeoutTask = nil
+            self.fail("被控端没有回应这次\(op.displayName)请求，"
+                + "可能是版本较旧或刚才掉线了。请确认状态后再试。")
         }
     }
 
@@ -389,6 +480,10 @@ final class QDSKPowerSession: ObservableObject {
 
     private func fail(_ message: String) {
         pendingRequestID = 0
+        // Any pending timeout belongs to the request that just failed; leaving
+        // it armed would let it fire later against an unrelated phase.
+        replyTimeoutTask?.cancel()
+        replyTimeoutTask = nil
         phase = .failed(message)
         statusText = message
         statusIsError = true
@@ -471,10 +566,19 @@ struct PowerPanel: View {
         var explanation: String {
             switch self {
             case .powerOff:
+                // The third sentence is not boilerplate: the host passes
+                // `bForceAppsClosed = TRUE` (power_rpc.cpp:487-490) on purpose,
+                // because an unsaved-document dialog on an unattended machine
+                // turns a requested shutdown into a shutdown that silently never
+                // happens. The user's unsaved work in Word or an editor is
+                // therefore discarded with no prompt, and on a phone there is no
+                // other cue to warn them.
                 return "被控端会在 5 秒后关机，这段时间里可以取消。"
+                    + "那台电脑上未保存的文档会被直接关闭，不会弹出保存提示。"
                     + "关机后画面会断开，需要有唤醒功能或有人在现场才能再开机。"
             case .reboot:
                 return "被控端会在 5 秒后重启，这段时间里可以取消。"
+                    + "那台电脑上未保存的文档会被直接关闭，不会弹出保存提示。"
                     + "重启期间画面会断开，开机后重新连接即可。"
             }
         }
@@ -499,8 +603,6 @@ struct PowerPanel: View {
                             "关机 / 重启：先确认，再有 5 秒可取消的倒计时。",
                             "唤醒：让被控端代为发出唤醒包（是否真的开机由网卡决定）。"
                         ],
-                        actionHint: "这三个功能都要手机端直连被控端才可用，"
-                            + "现在连的是 VNC 兼容通道，所以这一页先只做展示。",
                         actionTitle: nil,
                         action: nil)
                 }

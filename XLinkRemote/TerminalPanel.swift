@@ -280,6 +280,10 @@ final class QDSKTerminalSession: ObservableObject {
     /// coalesced into one view update instead of thousands.
     @Published private(set) var renderedText: String = ""
     @Published private(set) var didTrim = false
+    /// True once the inbound sequence showed a gap. Sticky for the rest of the
+    /// session: the missing bytes are gone for good, so nothing later in the
+    /// stream can honestly retract the warning (see `gapNotice`).
+    @Published private(set) var didDropFrames = false
     @Published private(set) var isRunning = false
     @Published private(set) var columns: Int = 80
     @Published private(set) var rows: Int = 24
@@ -292,6 +296,10 @@ final class QDSKTerminalSession: ObservableObject {
     private var filter = QDSKTerminalTextFilter()
     private var utf8 = QDSKIncrementalUTF8()
     private var outboundSequence: UInt32 = 0
+    /// `seq` of the last inbound `.output` frame, `nil` before the first one.
+    /// The host numbers output from 1 and reseeds it on every Start
+    /// (`term_host.cpp:409`), so this is only ever compared for continuity.
+    private var lastInboundSeq: UInt32?
     private var lastSentCols = 0
     private var lastSentRows = 0
     private var flushScheduled = false
@@ -327,6 +335,18 @@ final class QDSKTerminalSession: ObservableObject {
         return didTrim ? "较早的输出已按 2000 行 / 240 KB 上限截断" : nil
     }
 
+    /// Shown above the output when the inbound stream had a hole.
+    ///
+    /// Deliberately *sticky* rather than a transient flash: the missing bytes
+    /// never arrive, so clean output afterwards cannot honestly retract the
+    /// claim, and the user usually notices the problem while scrolling back
+    /// through the text rather than at the instant the frame was dropped. It
+    /// clears in `start()` (new session, new stream) and in `clear()` (the user
+    /// discarded the very output the notice is about).
+    var gapNotice: String? {
+        return didDropFrames ? "输出有缺失（被控端到手机的链路丢了数据），下面的内容可能不完整。" : nil
+    }
+
     // MARK: Lifecycle
 
     /// Sends `kTermStart`. Safe to call twice; the second call is a no-op while
@@ -339,6 +359,11 @@ final class QDSKTerminalSession: ObservableObject {
         buffer.clear()
         renderedText = ""
         didTrim = false
+        // A new session means a new inbound stream: the host reseeds its output
+        // counter to 1 on Start (`term_host.cpp:409`), so carrying the old value
+        // across would report a bogus gap on the first frame of every session.
+        didDropFrames = false
+        lastInboundSeq = nil
         columns = QDSK.clampCols(columns)
         rows = QDSK.clampRows(rows)
         lastSentCols = columns
@@ -435,6 +460,11 @@ final class QDSKTerminalSession: ObservableObject {
         filter.reset()
         renderedText = ""
         didTrim = false
+        // The notice describes the text that was just thrown away, so it goes
+        // with it. `lastInboundSeq` deliberately survives: the stream did not
+        // restart, and forgetting it would blind the very next comparison and
+        // swallow a real gap right after a clear.
+        didDropFrames = false
     }
 
     // MARK: Receive
@@ -442,6 +472,32 @@ final class QDSKTerminalSession: ObservableObject {
     func receive(_ frame: QDSKTermFrame) {
         switch frame.op {
         case .output:
+            // Gap detection before the bytes are touched. The host stamps every
+            // output frame 1,2,3... per session (term_host.cpp:34-39) precisely
+            // so a client can notice a hole: over TCP today a gap should be
+            // impossible, but a backpressured or relayed future path would drop
+            // frames silently, and a missing `make` error line is a wrong answer
+            // the user cannot see. `&+` because the counter is a UInt32 that
+            // wraps and `+` would trap there at 4 billion frames.
+            if let last = lastInboundSeq, frame.sequence != last &+ 1 {
+                // A jump back to exactly 1 is the host reseeding its counter in
+                // Start() (term_host.cpp:409), not loss: a host process restart
+                // or a reconnect can hand this client a fresh stream without the
+                // client's own `start()` having run again (it early-returns while
+                // `isRunning` is still true), so `lastInboundSeq` may survive
+                // across it. Calling that a gap would cry wolf on every
+                // reconnect, which trains the user to ignore the warning.
+                //
+                // The one wrap case where 1 really is a skip: after `last` hits
+                // UInt32.max the next legitimate number is 0, so a 1 there means
+                // frame 0 was lost. Reporting it costs nothing and keeps the
+                // restart rule from hiding a real gap.
+                if frame.sequence != 1 || last == UInt32.max {
+                    didDropFrames = true
+                }
+            }
+            lastInboundSeq = frame.sequence
+
             // Two decoders are needed, in this order, and the order matters:
             // `utf8` fixes characters split across frames, then `filter` strips
             // escape sequences. A sequence can itself straddle a boundary, so
@@ -557,8 +613,6 @@ struct TerminalPanel: View {
                             "键位：Esc、Tab、Ctrl+C／D／Z、方向键、回车。",
                             "尺寸：窗口变化时通知被控端调整 pty。"
                         ],
-                        actionHint: "终端要手机端直连被控端才可用，"
-                            + "现在连的是 VNC 兼容通道，所以这一页先只做展示。",
                         actionTitle: nil,
                         action: nil)
                 }
@@ -641,6 +695,18 @@ struct TerminalPanel: View {
                                 .font(.system(.caption2, design: .monospaced))
                                 .foregroundStyle(.tertiary)
                                 .padding(.bottom, 4)
+                        }
+
+                        // Above the text rather than in the status line: the
+                        // status line answers "what is happening now" and is
+                        // rewritten by every send/receive, while this claim is
+                        // about output already on screen and must survive that.
+                        if let notice = session.gapNotice {
+                            Text(notice)
+                                .font(.system(.caption2, design: .monospaced))
+                                .foregroundStyle(.orange)
+                                .padding(.bottom, 4)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
 
                         Text(session.renderedText.isEmpty
