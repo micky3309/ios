@@ -59,9 +59,16 @@ jobs:
           # "scheme not found" if generation silently produced nothing.
           test -d XLinkRemote.xcodeproj
 
+      # The build log is only downloadable by someone with admin rights on the
+      # repository, which makes an ordinary failure ("exit code 65") impossible
+      # to diagnose from outside. Two things fix that here:
+      #   1. the full log is written to a file and uploaded as an artifact;
+      #   2. every compiler error is re-emitted as a workflow annotation, and
+      #      annotations are readable through the public checks API.
       - name: Build (unsigned, device arch)
         run: |
           set -o pipefail
+          mkdir -p ci-logs
           xcodebuild \
             -project XLinkRemote.xcodeproj \
             -scheme XLinkRemote \
@@ -77,7 +84,29 @@ jobs:
             CODE_SIGN_ENTITLEMENTS="" \
             DEVELOPMENT_TEAM="" \
             SWIFT_TREAT_WARNINGS_AS_ERRORS=NO \
-            build
+            build 2>&1 | tee ci-logs/xcodebuild.log
+          # tee masks xcodebuild's status under pipefail, so recover it with
+          # PIPESTATUS and fail the step ourselves.
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            echo "=== compiler errors ==="
+            grep -E '(error:|warning:)' ci-logs/xcodebuild.log | head -60 || true
+            # Annotations cap at 50 per step; the first errors are the ones that
+            # matter, since later ones are usually downstream of them.
+            grep -E 'error:' ci-logs/xcodebuild.log | head -20 | while IFS= read -r line; do
+              echo "::error title=Swift build error::$line"
+            done
+            exit "$status"
+          fi
+
+      - name: Upload xcodebuild log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: ci-logs/xcodebuild.log
+          retention-days: 14
+          if-no-files-found: ignore
 
       - name: Verify the app bundle
         run: |
