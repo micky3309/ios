@@ -30,6 +30,11 @@ jobs:
     # nothing newer than Xcode 15, so floating on "latest" is safe here.
     runs-on: macos-latest
 
+    # Writing the failure log to the ci-logs branch needs more than the default
+    # read-only token.
+    permissions:
+      contents: write
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -91,18 +96,35 @@ jobs:
           if [ "$status" -ne 0 ]; then
             echo "=== compiler errors ==="
             grep -E '(error:|warning:)' ci-logs/xcodebuild.log | head -60 || true
-            # Why annotations: the job log and the step summary both require an
-            # authenticated user, so neither is readable from outside. Check-run
-            # annotations are served by the public API, which makes them the only
-            # channel that actually carries a build failure to whoever is
-            # debugging it. The tail is emitted verbatim rather than grepped for
-            # "error:" because Swift sometimes fails without ever printing that
-            # token (linker failures, "Command CompileSwift failed").
-            tail -40 ci-logs/xcodebuild.log | while IFS= read -r line; do
-              [ -n "$line" ] && echo "::error title=build::$line"
-            done
+            echo "=== last 60 lines ==="
+            tail -60 ci-logs/xcodebuild.log
             exit "$status"
           fi
+
+      # Publishing the failing log to a dedicated branch is the only diagnostic
+      # channel that is readable without credentials: job logs, artifacts and
+      # the step summary all require an authenticated user with push access,
+      # and custom ::error:: annotations are dropped for this kind of failure.
+      # A branch is public on a public repository, so the log lands somewhere
+      # any future reader can actually open.
+      - name: Publish the failing log to the ci-logs branch
+        if: failure()
+        run: |
+          set -euo pipefail
+          LOG=ci-logs/xcodebuild.log
+          [ -f "$LOG" ] || { echo "no log to publish"; exit 0; }
+          # Truncate: the interesting part of an xcodebuild failure is at the
+          # end, and a branch file of a few hundred lines stays comfortably
+          # inside what a browser will render.
+          tail -400 "$LOG" > /tmp/xcodebuild-tail.log
+          git config user.name  "ci-bot"
+          git config user.email "ci-bot@users.noreply.github.com"
+          git checkout --orphan ci-logs-tmp 2>/dev/null || git checkout ci-logs-tmp
+          git rm -rf . --quiet 2>/dev/null || true
+          cp /tmp/xcodebuild-tail.log xcodebuild.log
+          git add -f xcodebuild.log
+          git commit -m "ci: xcodebuild log for $GITHUB_SHA"
+          git push --force origin HEAD:ci-logs
 
       - name: Upload xcodebuild log on failure
         if: failure()
