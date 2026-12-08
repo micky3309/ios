@@ -1,0 +1,1121 @@
+//
+//  QDSKProtocol.swift
+//  XLinkRemote
+//
+//  ============================ WHAT THIS FILE IS ===========================
+//  Byte-exact codec for the QDSK wire protocol: the framing header, the
+//  capability bitmap, and the three message families the remote screen's panels
+//  need (FT_CTRL, FT_FILE, FT_TERM).
+//
+//  This file is deliberately pure: no sockets, no `Network`, no Foundation
+//  streams, no UI. Every function turns bytes into values or values into bytes,
+//  which makes it the one piece of a future QDSK transport that can be reused
+//  as-is, and the only piece worth reviewing byte by byte.
+//
+//  ===================== WHY THIS IS NOT IN RFBProto.swift ==================
+//  The two protocols disagree about nearly everything mechanical, and mixing
+//  them in one file is how "it works but the numbers are wrong" bugs happen:
+//
+//    * byte order   -- RFB is BIG-endian (RFC 6143); QDSK is LITTLE-endian,
+//                      because it is written straight out of a packed C struct
+//                      on a little-endian host.
+//    * framing      -- RFB messages have no length prefix at all; QDSK wraps
+//                      everything in a 16-byte header carrying `len`.
+//    * errors       -- RFB has no error channel at all; QDSK has a reply flag,
+//                      an error flag and a signed result/errno field.
+//
+//  So this file gets its own LE reader/writer instead of reusing
+//  `RFBByteReader` / `RFBByteWriter`. Two protocols, two byte orders, zero
+//  shared assumptions.
+//
+//  ============================ THE REFERENCE ==============================
+//  Ground truth is `qdesk/common.h` (packed structs, little-endian) and the
+//  Android port that has been debugged against a real host
+//  (`xdesk-android/.../Protocol.java`). Where the two disagreed, the C header
+//  won. Four details in here are the kind that silently corrupt a session if
+//  they are guessed, and each is called out at its definition:
+//
+//    1. FILE replies OR the reply bit into `op`; CTRL replies put it in `flags`.
+//    2. `kFileError` has no result field -- its code rides in `flags` as int16.
+//    3. `kFileList` never sets a "last page" bit; a short page is the only end.
+//    4. The FT_TERM body is a raw UTF-8 byte stream and may split a character.
+//
+
+import Foundation
+import CryptoKit
+
+// MARK: - Protocol constants
+
+/// Everything the protocol fixes as a number or a size, in one place.
+///
+/// Named `QDSK` rather than `Proto` or `Constants` so a call site reads
+/// `QDSK.fileMaxChunk`, which cannot be confused with the RFB side.
+enum QDSK {
+
+    // ---- framing --------------------------------------------------------
+
+    /// 'QDSK' as read by a little-endian u32.
+    static let magic: UInt32 = 0x5144_534B
+    /// 'DSK2' little-endian. Used inside the client hello payload only.
+    static let magic2: UInt32 = 0x324B_5344
+
+    /// `WireHdr`: magic(4) + type(1) + flags(1) + aux(2) + len(4) + seq(4).
+    static let headerLength = 16
+
+    /// Bumped by the host when a frame body changes shape. A caps message with
+    /// any other version is ignored by both sides.
+    static let capsVersion: UInt16 = 1
+
+    // ---- FT_CTRL --------------------------------------------------------
+
+    /// `CtrlMsg`: op(2) + flags(2) + reqId(4) + result(4).
+    static let controlLength = 12
+
+    /// Set by the host on a reply; never set by a client.
+    static let controlReplyFlag: UInt16 = 0x8000
+    /// Set by the host when it refused or failed. `result` carries the code.
+    static let controlErrorFlag: UInt16 = 0x4000
+
+    // ---- FT_FILE --------------------------------------------------------
+
+    /// `FileMsg`: op(2) + flags(2) + xid(4) + seq(4) + offset(8).
+    static let fileHeaderLength = 20
+
+    /// ============ Reply bit: the header says `op`, use `op` ================
+    /// `common.h` documents control replies as `CtrlMsg{op|kCtrlReplyFlag, …}`
+    /// and file replies as `FileMsg{op=kFileOpen|reply, …}` — in both cases the
+    /// bit is OR'd into **`op`**, so both readers have to mask it before
+    /// switching on the opcode. `power_rpc.cpp`'s `SendReply` also mirrors the
+    /// bit into `flags` and `file_xfer.cpp` does not, so `flags` cannot be the
+    /// authority for either channel. Test `op` first, accept `flags` as a
+    /// courtesy, and never trust `flags` alone.
+    static let fileReplyFlag: UInt16 = 0x8000
+    static let fileErrorFlag: UInt16 = 0x4000
+
+    /// Chunk size used by both directions. The host's read buffer is this size,
+    /// so a larger chunk is not an error but is pointless.
+    static let fileMaxChunk = 60 * 1024
+    /// How many chunks may be in flight before an ack is required. This is the
+    /// only flow control the protocol has: send faster and the host drops.
+    static let fileWindowChunks = 8
+    /// Hard ceiling the host enforces on a single transfer: 8 GiB.
+    static let fileMaxBytes: UInt64 = 8 * 1024 * 1024 * 1024
+
+    /// `FileOpenReq`: version(2) + flags(2) + size(8), then the UTF-8 path.
+    static let fileOpenRequestLength = 12
+    /// `FileOpenRsp`: result(4) + size(8) + mtime(8).
+    static let fileOpenResponseLength = 20
+    /// `FileListRsp`: result(4) + count(4) + page(4).
+    static let fileListResponseLength = 12
+    /// `FileListEntry`: size(8) + mtime(8) + nameLen(4) + isDir(1) + rsv(3).
+    static let fileListEntryLength = 24
+
+    static let fileFlagPull: UInt16 = 0x0001
+    static let fileFlagPush: UInt16 = 0x0002
+    static let fileFlagOverwrite: UInt16 = 0x0004
+    static let fileVersion: UInt16 = 1
+
+    /// The host caps a listing page here and — see `QDSKFileListPage` — has no
+    /// "last page" flag at all.
+    static let fileListMaxEntries = 256
+
+    // ---- FT_TERM --------------------------------------------------------
+
+    /// `TermMsg`: op(2) + cols(2) + rows(2) + rsv(2) + seq(4) + len(4).
+    static let termHeaderLength = 16
+    /// Largest FT_TERM payload either side will accept.
+    static let termMaxPayload = 64 * 1024
+
+    static let termMinCols = 20
+    static let termMaxCols = 400
+    static let termMinRows = 5
+    static let termMaxRows = 200
+
+    static func clampCols(_ value: Int) -> Int {
+        return min(max(value, termMinCols), termMaxCols)
+    }
+
+    static func clampRows(_ value: Int) -> Int {
+        return min(max(value, termMinRows), termMaxRows)
+    }
+
+    // ---- error text -----------------------------------------------------
+
+    /// The user-facing sentence for a `kCtrlErr*` code.
+    ///
+    /// Codes arrive three ways: `CtrlMsg.result`, `CtrlMsg.flags` with the error
+    /// bit, or `FileMsg.flags` for `kFileError`. All three funnel through here
+    /// so the panels cannot disagree about what -4 means.
+    static func errorText(_ code: Int32) -> String {
+        switch code {
+        case QDSKErrorCode.denied.rawValue:
+            return "被控端拒绝了这次操作"
+        case QDSKErrorCode.unsupported.rawValue:
+            return "被控端不支持这个操作"
+        case QDSKErrorCode.failed.rawValue:
+            return "被控端执行失败"
+        case QDSKErrorCode.busy.rawValue:
+            return "被控端正忙，稍后再试"
+        case QDSKErrorCode.badArguments.rawValue:
+            return "参数不合法"
+        default:
+            return "被控端返回了错误码 \(code)"
+        }
+    }
+}
+
+// MARK: - Frame types
+
+/// `WireHdr.type`. Only the three that the panels use are named; the media ones
+/// are listed so a log dump is readable rather than a row of numbers.
+enum QDSKFrameType: UInt8 {
+    case clientHello = 6
+    case ack = 7
+    case viewport = 8
+    case caps = 9
+    case cursor = 10
+    case text = 11
+    case cursorImage = 12
+    case audioConfig = 13
+    case audio = 14
+    case control = 15
+    case file = 16
+    case term = 17
+
+    var displayName: String {
+        switch self {
+        case .clientHello: return "ClientHello"
+        case .ack: return "Ack"
+        case .viewport: return "Viewport"
+        case .caps: return "Caps"
+        case .cursor: return "Cursor"
+        case .text: return "Text"
+        case .cursorImage: return "CursorImage"
+        case .audioConfig: return "AudioCfg"
+        case .audio: return "Audio"
+        case .control: return "Ctrl"
+        case .file: return "File"
+        case .term: return "Term"
+        }
+    }
+}
+
+// MARK: - Capabilities
+
+/// The `CapsMsg.flags` bitmap.
+///
+/// Two rules from the host side matter to the UI:
+///
+///   * Absence of an FT_CAPS frame means "no capabilities", not "unknown, assume
+///     everything". The host only sends caps when it has something to grant.
+///   * A frame gated by a capability the host did not grant is **silently
+///     dropped** and counted as "dropped". There is no error, no timeout, no
+///     log entry the client can see. That is why every panel checks the
+///     capability *before* sending and explains itself instead of spinning.
+struct QDSKCapabilities: OptionSet, Equatable {
+    let rawValue: UInt16
+
+    init(rawValue: UInt16) {
+        self.rawValue = rawValue
+    }
+
+    static let relativePointer = QDSKCapabilities(rawValue: 0x0001)
+    static let extendedButtons = QDSKCapabilities(rawValue: 0x0002)
+    static let unicodeText = QDSKCapabilities(rawValue: 0x0004)
+    static let cursorSync = QDSKCapabilities(rawValue: 0x0008)
+    static let cursorImage = QDSKCapabilities(rawValue: 0x0010)
+    static let audio = QDSKCapabilities(rawValue: 0x0020)
+    /// Remote power: lock, power off, reboot, wake-on-LAN.
+    static let control = QDSKCapabilities(rawValue: 0x0040)
+    /// Browsing and transferring files on the host.
+    static let file = QDSKCapabilities(rawValue: 0x0080)
+    /// The host's pseudo-terminal.
+    static let terminal = QDSKCapabilities(rawValue: 0x0100)
+
+    /// Everything a host can grant.
+    static let all: QDSKCapabilities = [
+        .relativePointer, .extendedButtons, .unicodeText, .cursorSync,
+        .cursorImage, .audio, .control, .file, .terminal
+    ]
+}
+
+/// What the session currently believes about capabilities.
+///
+/// `unknown` is the honest state for a transport that never negotiates caps at
+/// all — which is exactly the RFB path this app is on today. Collapsing it into
+/// `.negotiated([])` would be a lie in one direction (implying the host said
+/// "nothing") and would make the panels' copy vaguer than it needs to be.
+enum QDSKCapabilityState: Equatable {
+    case unknown
+    case negotiated(QDSKCapabilities)
+
+    /// Whether a frame gated by `capability` will be accepted by the host.
+    ///
+    /// `unknown` returns false: sending a gated frame into a stream that does
+    /// not understand it is never safe, and a silent drop is the worst possible
+    /// failure mode.
+    func grants(_ capability: QDSKCapabilities) -> Bool {
+        switch self {
+        case .unknown:
+            return false
+        case .negotiated(let granted):
+            return granted.contains(capability)
+        }
+    }
+}
+
+// MARK: - Frame header
+
+/// `struct WireHdr`. 16 bytes, little-endian, `#pragma pack(1)` on the wire.
+struct QDSKFrameHeader {
+
+    var type: QDSKFrameType
+    var flags: UInt8
+    /// Meaning depends on the frame type; unused by everything in this file.
+    var auxiliary: UInt16
+    /// Body length in bytes, excluding this header.
+    var bodyLength: UInt32
+    var sequence: UInt32
+
+    /// Validates the magic and the type, and refuses a body length that could
+    /// not possibly fit — a corrupt header must not be allowed to become a huge
+    /// allocation downstream.
+    static func parse(_ data: Data) -> QDSKFrameHeader? {
+        var reader = QDSKReader(data)
+        guard let magic = reader.u32(), magic == QDSK.magic else { return nil }
+        guard let rawType = reader.u8(), let type = QDSKFrameType(rawValue: rawType) else {
+            return nil
+        }
+        guard let flags = reader.u8(),
+              let aux = reader.u16(),
+              let length = reader.u32(),
+              let seq = reader.u32() else { return nil }
+        // 16 MiB is comfortably above the terminal payload ceiling and well
+        // below "a corrupted u32 turned into an allocation".
+        guard length <= 16 * 1024 * 1024 else { return nil }
+        return QDSKFrameHeader(type: type,
+                               flags: flags,
+                               auxiliary: aux,
+                               bodyLength: length,
+                               sequence: seq)
+    }
+
+    func serialized() -> Data {
+        var writer = QDSKWriter()
+        writer.u32(QDSK.magic)
+        writer.u8(type.rawValue)
+        writer.u8(flags)
+        writer.u16(auxiliary)
+        writer.u32(bodyLength)
+        writer.u32(sequence)
+        return writer.data
+    }
+}
+
+// MARK: - FT_CTRL
+
+/// `CtrlMsg.op`.
+///
+/// The power ops carry a delay in the request tail so the host can defer the
+/// action long enough for this reply, the host's own FT_BYE and the user's
+/// countdown to arrive before the machine goes away.
+enum QDSKControlOp: UInt16 {
+    case ping = 1
+    case info = 2
+    case lock = 3
+    case powerOff = 4
+    case reboot = 5
+    /// "Tell me a MAC so I can ask you to send the magic packet."
+    case powerOnHint = 6
+    /// "Send the magic packet for this MAC."
+    case wakeOnLAN = 7
+    case cancelPower = 8
+
+    var displayName: String {
+        switch self {
+        case .ping: return "Ping"
+        case .info: return "Info"
+        case .lock: return "锁屏"
+        case .powerOff: return "关机"
+        case .reboot: return "重启"
+        case .powerOnHint: return "查询网卡"
+        case .wakeOnLAN: return "唤醒"
+        case .cancelPower: return "取消关机"
+        }
+    }
+
+    /// Whether the op is a "power" op in the sense the countdown cares about.
+    var isShutdownKind: Bool {
+        return self == .powerOff || self == .reboot
+    }
+}
+
+/// One decoded `CtrlMsg` plus its tail.
+struct QDSKControlMessage: Equatable {
+    var op: QDSKControlOp
+    var flags: UInt16
+    var requestID: UInt32
+    var result: Int32
+    var tail: Data
+
+    /// ==================== WHERE THE REPLY BIT ACTUALLY LIVES ==============
+    /// `common.h` documents the reply as `CtrlMsg{op|kCtrlReplyFlag, ...}` —
+    /// the bit is OR'd into **`op`**, not `flags` — and `power_rpc.cpp`'s
+    /// `SendReply` does exactly that:
+    ///
+    ///     m.op    = static_cast<uint16_t>(op | kCtrlReplyFlag);
+    ///     m.flags = static_cast<uint16_t>(kCtrlReplyFlag |
+    ///                                     (result != 0 ? kCtrlErrFlag : 0));
+    ///
+    /// It happens to write the bit into both, so a `flags`-only check works
+    /// against this host. It is still the wrong check: `flags & kCtrlReplyFlag`
+    /// reads a *mirrored* copy, and a host that followed the header comment
+    /// without the implementation would leave `flags` at 0. Track both, and
+    /// treat either one as authoritative. `op` is stored already masked, so
+    /// the rest of the client can switch on it without knowing about the bit.
+    var replyBitWasInOp: Bool
+
+    /// The flags bit and the op bit are both accepted; `result` is the detail.
+    /// Either an error bit or a non-zero result means the operation did not
+    /// happen, and every one of those has to reach the user.
+    var isError: Bool {
+        return (flags & QDSK.controlErrorFlag) != 0 || result != 0
+    }
+
+    var isReply: Bool {
+        return replyBitWasInOp || (flags & QDSK.controlReplyFlag) != 0
+    }
+
+    /// The error code to show, favouring `result` because that is where the
+    /// host puts `kCtrlErr*`. A bare error bit with a zero result still has to
+    /// produce something printable.
+    var errorCode: Int32 {
+        return result != 0 ? result : QDSKErrorCode.failed.rawValue
+    }
+}
+
+// MARK: - FT_FILE
+
+/// `FileMsg.op`, with the reply bit already stripped.
+enum QDSKFileOp: UInt16 {
+    case open = 1
+    case data = 2
+    case ack = 3
+    case close = 4
+    case error = 5
+    case list = 6
+
+    var displayName: String {
+        switch self {
+        case .open: return "Open"
+        case .data: return "Data"
+        case .ack: return "Ack"
+        case .close: return "Close"
+        case .error: return "Error"
+        case .list: return "List"
+        }
+    }
+}
+
+/// The fixed part of a `FileMsg`, with the reply/error bits split out.
+struct QDSKFileFrame {
+    var op: QDSKFileOp
+    var isReply: Bool
+    var flags: UInt16
+    var xid: UInt32
+    var sequence: UInt32
+    var offset: UInt64
+    /// Everything past the 20-byte header: path, payload, digest or message.
+    var tail: Data
+
+    var isError: Bool {
+        return (flags & QDSK.fileErrorFlag) != 0 || (flags & QDSK.controlErrorFlag) != 0
+    }
+
+    /// `kFileError` puts `kCtrlErr*` in `flags`, not in a result field.
+    var errorCode: Int32 {
+        return QDSK.fileErrorCode(flags: flags)
+    }
+
+    var errorReason: String {
+        return String(data: tail, encoding: .utf8) ?? ""
+    }
+}
+
+/// One directory entry from a `kFileList` reply.
+struct QDSKFileEntry: Equatable {
+    var name: String
+    var size: UInt64
+    /// Unix seconds. Zero when the host could not stat it.
+    var modified: UInt64
+    var isDirectory: Bool
+
+    var modifiedDate: Date? {
+        return modified > 0 ? Date(timeIntervalSince1970: TimeInterval(modified)) : nil
+    }
+}
+
+/// One decoded page of a `kFileList` reply.
+struct QDSKFileListPage {
+    var result: Int32
+    var page: UInt32
+    var entries: [QDSKFileEntry]
+
+    var isOK: Bool {
+        return result == 0
+    }
+
+    /// ==================== THE ONLY END-OF-LISTING SIGNAL ==================
+    /// `kFileListLast` exists in the header but the host never sets it
+    /// (`file_xfer.cpp` has no reads of it at all), so a client that waits for
+    /// a last-page flag waits forever, exactly one page deep.
+    ///
+    /// The tempting substitute — "a short page means the end" — is **also
+    /// wrong**. The host pages by `page * kFileListMaxEntries` *and* caps each
+    /// page at `kFileMaxChunk` bytes (`file_xfer.cpp:1476-1491`), so a directory
+    /// of 300 short files yields one full page, and a directory of 8 files with
+    /// very long names can yield a short first page with more behind it.
+    ///
+    /// The only sound end marker is an **empty page**: the host always returns
+    /// the entries at indices `[page * 256, ...)`, so an empty page means the
+    /// cursor ran past the end. Callers must keep requesting `page + 1` until
+    /// this is true.
+    var isLastPage: Bool {
+        return entries.isEmpty
+    }
+
+    /// True when the page was cut short by the byte budget rather than by the
+    /// entry count. Purely informational — it must NOT be used to stop paging.
+    var wasByteLimited: Bool {
+        return !entries.isEmpty && entries.count < QDSK.fileListMaxEntries
+    }
+}
+
+/// One decoded `FileOpenRsp`.
+struct QDSKFileOpenResponse {
+    var result: Int32
+    var size: UInt64
+    var modified: UInt64
+
+    var isOK: Bool {
+        return result == 0
+    }
+}
+
+// MARK: - FT_TERM
+
+/// `TermMsg.op`.
+enum QDSKTermOp: UInt16 {
+    case start = 1
+    case output = 2
+    case input = 3
+    case resize = 4
+    case close = 5
+
+    var displayName: String {
+        switch self {
+        case .start: return "Start"
+        case .output: return "Output"
+        case .input: return "Input"
+        case .resize: return "Resize"
+        case .close: return "Close"
+        }
+    }
+}
+
+/// One decoded `TermMsg`.
+struct QDSKTermFrame {
+    var op: QDSKTermOp
+    var columns: UInt16
+    var rows: UInt16
+    var sequence: UInt32
+    /// Raw tail bytes. For `.output` these are UTF-8 **and may end mid-glyph**;
+    /// they must be fed to `QDSKIncrementalUTF8`, never to `String(data:encoding:)`
+    /// directly, or one split emoji becomes two replacement characters.
+    var payload: Data
+}
+
+// MARK: - Error codes
+
+/// `kCtrlErr*`, shared by FT_CTRL and `kFileError`.
+enum QDSKErrorCode: Int32 {
+    case denied = -1
+    case unsupported = -2
+    case failed = -3
+    case busy = -4
+    case badArguments = -5
+}
+
+// MARK: - Little-endian writer
+
+/// Append-only builder. Every multi-byte field goes out little-endian, which is
+/// the opposite of `RFBByteWriter` — see the file header.
+struct QDSKWriter {
+    private(set) var data = Data()
+
+    init() {
+        data = Data()
+    }
+
+    mutating func u8(_ value: UInt8) {
+        data.append(value)
+    }
+
+    mutating func u16(_ value: UInt16) {
+        data.append(UInt8(truncatingIfNeeded: value))
+        data.append(UInt8(truncatingIfNeeded: value >> 8))
+    }
+
+    mutating func u32(_ value: UInt32) {
+        data.append(UInt8(truncatingIfNeeded: value))
+        data.append(UInt8(truncatingIfNeeded: value >> 8))
+        data.append(UInt8(truncatingIfNeeded: value >> 16))
+        data.append(UInt8(truncatingIfNeeded: value >> 24))
+    }
+
+    mutating func i32(_ value: Int32) {
+        u32(UInt32(bitPattern: value))
+    }
+
+    mutating func u64(_ value: UInt64) {
+        u32(UInt32(truncatingIfNeeded: value))
+        u32(UInt32(truncatingIfNeeded: value >> 32))
+    }
+
+    mutating func raw(_ bytes: Data) {
+        data.append(bytes)
+    }
+
+    mutating func zeros(_ count: Int) {
+        data.append(Data(repeating: 0, count: count))
+    }
+}
+
+// MARK: - Little-endian reader
+
+/// Bounds-checked reader that returns `nil` instead of trapping.
+///
+/// Optional-returning is the right shape here: this parses bytes that arrived
+/// over a network from a peer that may be a different version than us. A crash
+/// in a parser is a worse outcome than a dropped frame.
+struct QDSKReader {
+
+    private let data: Data
+    private(set) var offset: Int
+
+    init(_ data: Data, offset: Int = 0) {
+        self.data = data
+        self.offset = max(0, offset)
+    }
+
+    var remaining: Int {
+        return data.count - offset
+    }
+
+    /// `Data` may have a non-zero `startIndex` after slicing, so every raw
+    /// index goes through `startIndex`. Indexing a slice from 0 is a crash.
+    private func byte(at index: Int) -> UInt8? {
+        guard index >= 0, index < data.count else { return nil }
+        return data[data.startIndex + index]
+    }
+
+    mutating func u8() -> UInt8? {
+        guard let value = byte(at: offset) else { return nil }
+        offset += 1
+        return value
+    }
+
+    mutating func u16() -> UInt16? {
+        guard let low = byte(at: offset), let high = byte(at: offset + 1) else { return nil }
+        offset += 2
+        return UInt16(low) | (UInt16(high) << 8)
+    }
+
+    mutating func u32() -> UInt32? {
+        guard let b0 = byte(at: offset),
+              let b1 = byte(at: offset + 1),
+              let b2 = byte(at: offset + 2),
+              let b3 = byte(at: offset + 3) else { return nil }
+        offset += 4
+        return UInt32(b0)
+            | (UInt32(b1) << 8)
+            | (UInt32(b2) << 16)
+            | (UInt32(b3) << 24)
+    }
+
+    mutating func i32() -> Int32? {
+        guard let value = u32() else { return nil }
+        return Int32(bitPattern: value)
+    }
+
+    mutating func u64() -> UInt64? {
+        guard let low = u32(), let high = u32() else { return nil }
+        return UInt64(low) | (UInt64(high) << 32)
+    }
+
+    mutating func bytes(_ count: Int) -> Data? {
+        guard count >= 0, remaining >= count else { return nil }
+        let start = data.startIndex + offset
+        let slice = data.subdata(in: start..<(start + count))
+        offset += count
+        return slice
+    }
+
+    mutating func skip(_ count: Int) -> Bool {
+        guard count >= 0, remaining >= count else { return false }
+        offset += count
+        return true
+    }
+
+    /// Everything that is left, without copying the offset forward.
+    func rest() -> Data {
+        guard remaining > 0 else { return Data() }
+        let start = data.startIndex + offset
+        return data.subdata(in: start..<data.endIndex)
+    }
+}
+
+// MARK: - Incremental UTF-8 decode
+
+/// Decodes a byte stream that may be cut at any point, including inside a
+/// multi-byte character.
+///
+/// The terminal path needs this and nothing else does: FT_TERM output is a raw
+/// byte stream chunked by the pty's write buffer, so a Chinese character or an
+/// emoji routinely straddles two frames. Decoding each frame independently
+/// turns every such character into two U+FFFD boxes, which looks like a broken
+/// terminal rather than a broken decoder.
+///
+/// The implementation keeps up to three unread bytes and retries: UTF-8
+/// continuation sequences are at most 4 bytes total, so at least one of the
+/// first four truncation lengths always decodes cleanly. Keeping the state in
+/// a value type means the caller can hold it in an `@Published` model without
+/// threading concerns.
+struct QDSKIncrementalUTF8 {
+
+    /// Bytes held back because they did not yet form a complete character.
+    private(set) var pending = Data()
+
+    init() {}
+
+    /// Feeds one frame's worth of bytes and returns whatever text is complete.
+    ///
+    /// Returns an empty string when the chunk was entirely a partial character,
+    /// which is normal and must not be treated as "no output".
+    mutating func decode(_ chunk: Data) -> String {
+        guard !chunk.isEmpty else { return "" }
+
+        var buffer = pending
+        buffer.append(chunk)
+
+        // Try the whole thing first; then progressively withhold 1, 2 and 3
+        // trailing bytes until the prefix is valid UTF-8. The withheld bytes
+        // are the start of a character that the next frame will finish.
+        let maximumTrim = min(3, buffer.count)
+        for trim in 0...maximumTrim {
+            let prefixLength = buffer.count - trim
+            if prefixLength == 0 { break }
+            let prefix = buffer.prefix(prefixLength)
+            if let text = String(data: Data(prefix), encoding: .utf8) {
+                pending = Data(buffer.suffix(trim))
+                return text
+            }
+        }
+
+        // Nothing decoded: either an incomplete character longer than we can
+        // hold, or genuinely invalid bytes. Drop the buffer rather than stall
+        // the terminal forever, and let the replacement character show.
+        pending = Data()
+        return String(decoding: buffer, as: UTF8.self)
+    }
+
+    /// Drops any half-character. Used when a session restarts, so a stale tail
+    /// cannot prefix the new shell's first output.
+    mutating func reset() {
+        pending = Data()
+    }
+}
+
+// MARK: - Frame builders
+
+extension QDSK {
+
+    /// Wraps `body` in a `WireHdr`.
+    ///
+    /// `seq` is per-frame-type and only used for gap detection; every caller in
+    /// this file passes the reqId or the transfer sequence, matching the host.
+    static func frame(type: QDSKFrameType,
+                      flags: UInt8 = 0,
+                      auxiliary: UInt16 = 0,
+                      sequence: UInt32 = 0,
+                      body: Data = Data()) -> Data {
+        var writer = QDSKWriter()
+        writer.u32(magic)
+        writer.u8(type.rawValue)
+        writer.u8(flags)
+        writer.u16(auxiliary)
+        writer.u32(UInt32(body.count))
+        writer.u32(sequence)
+        writer.raw(body)
+        return writer.data
+    }
+
+    // ---- CTRL -----------------------------------------------------------
+
+    /// A `CtrlMsg` in an FT_CTRL frame.
+    ///
+    /// The power ops put a `u32` delay in `tail`; the wake-on-LAN request puts a
+    /// 6-byte MAC there; everything else sends an empty tail.
+    static func controlFrame(op: QDSKControlOp,
+                             requestID: UInt32,
+                             flags: UInt16 = 0,
+                             result: Int32 = 0,
+                             tail: Data = Data()) -> Data {
+        var body = QDSKWriter()
+        body.u16(op.rawValue)
+        body.u16(flags)
+        body.u32(requestID)
+        body.i32(result)
+        body.raw(tail)
+        return frame(type: .control, sequence: requestID, body: body.data)
+    }
+
+    /// Power off / reboot request with the "how long to wait" field.
+    static func powerFrame(op: QDSKControlOp, requestID: UInt32, delaySeconds: Int) -> Data {
+        var tail = QDSKWriter()
+        tail.u32(UInt32(max(0, delaySeconds)))
+        return controlFrame(op: op, requestID: requestID, tail: tail.data)
+    }
+
+    /// Parses the *body* of an FT_CTRL frame (the 16-byte header already
+    /// removed by the transport).
+    ///
+    /// The reply flag has to be masked off `op` before the enum lookup,
+    /// otherwise every single reply fails to parse: `kCtrlReplyFlag` is 0x8000,
+    /// so a reply to `kCtrlPowerOff` arrives as `0x8004`, which is not a member
+    /// of `CtrlOp` and would be rejected as a malformed frame. That failure mode
+    /// is silent — the client would wait forever for an answer it had actually
+    /// received.
+    static func parseControl(_ body: Data) -> QDSKControlMessage? {
+        var reader = QDSKReader(body)
+        guard let rawOp = reader.u16(),
+              let flags = reader.u16(),
+              let requestID = reader.u32(),
+              let result = reader.i32() else { return nil }
+
+        let replyBitSet = (rawOp & controlReplyFlag) != 0
+        let maskedOp = rawOp & ~controlReplyFlag
+        guard let op = QDSKControlOp(rawValue: maskedOp) else { return nil }
+
+        return QDSKControlMessage(op: op,
+                                  flags: flags,
+                                  requestID: requestID,
+                                  result: result,
+                                  tail: reader.rest(),
+                                  replyBitWasInOp: replyBitSet)
+    }
+
+    // ---- FILE -----------------------------------------------------------
+
+    /// The shared 20-byte `FileMsg` prefix.
+    private static func fileHeader(op: QDSKFileOp,
+                                   flags: UInt16,
+                                   xid: UInt32,
+                                   sequence: UInt32,
+                                   offset: UInt64) -> Data {
+        var body = QDSKWriter()
+        body.u16(op.rawValue)
+        body.u16(flags)
+        body.u32(xid)
+        body.u32(sequence)
+        body.u64(offset)
+        return body.data
+    }
+
+    /// `kFileOpen` for a pull (download) or a push (upload).
+    ///
+    /// `size` is the byte count the sender expects to move. For a pull the host
+    /// fills in the real size in the reply; for a push it is the local file
+    /// size and the host refuses rather than truncating if the sender disagrees.
+    static func fileOpenFrame(xid: UInt32,
+                              flags: UInt16,
+                              size: UInt64,
+                              path: String) -> Data {
+        var body = fileHeader(op: .open, flags: flags, xid: xid, sequence: 0, offset: 0)
+        var request = QDSKWriter()
+        request.u16(fileVersion)
+        request.u16(flags)
+        request.u64(size)
+        body.append(request.data)
+        body.append(path.data(using: .utf8) ?? Data())
+        return frame(type: .file, sequence: xid, body: body)
+    }
+
+    /// One `kFileData` chunk. `sequence` must start at 0 and increase by one with
+    /// no gaps; `offset` must equal the sum of all previous chunk lengths. The
+    /// host validates both and kills the transfer on any mismatch.
+    static func fileDataFrame(xid: UInt32,
+                              sequence: UInt32,
+                              offset: UInt64,
+                              payload: Data) -> Data {
+        var body = fileHeader(op: .data, flags: 0, xid: xid, sequence: sequence, offset: offset)
+        body.append(payload)
+        return frame(type: .file, sequence: sequence, body: body)
+    }
+
+    /// `kFileAck` is **cumulative**: "everything up to and including `sequence`
+    /// is durable". It is the only source of truth for transfer progress.
+    static func fileAckFrame(xid: UInt32, sequence: UInt32) -> Data {
+        let body = fileHeader(op: .ack, flags: 0, xid: xid, sequence: sequence, offset: 0)
+        return frame(type: .file, sequence: sequence, body: body)
+    }
+
+    /// `kFileClose` finalises the transfer. For a push the host verifies the
+    /// SHA-256 in the tail and deletes the file on mismatch, so this must only
+    /// be sent when every byte has been acked.
+    static func fileCloseFrame(xid: UInt32,
+                               sequence: UInt32,
+                               offset: UInt64,
+                               digest: Data?) -> Data {
+        var body = fileHeader(op: .close, flags: 0, xid: xid, sequence: sequence, offset: offset)
+        if let digest = digest, digest.count == 32 {
+            body.append(digest)
+        } else {
+            body.append(Data(repeating: 0, count: 32))
+        }
+        return frame(type: .file, sequence: sequence, body: body)
+    }
+
+    /// `kFileError` — the **cancel** message.
+    ///
+    /// Sending `kFileClose` to abort would be read as "the transfer finished",
+    /// and the host would compare its digest against a truncated file, fail the
+    /// check and report corruption. `kFileError` is the only abort that tells
+    /// the host to throw its partial file away.
+    static func fileErrorFrame(xid: UInt32, code: Int32, reason: String) -> Data {
+        var body = QDSKWriter()
+        body.u16(QDSKFileOp.error.rawValue)
+        // FileMsg has no result field, so the code rides in flags as a signed
+        // 16-bit value. This is what the host reads back.
+        body.u16(UInt16(truncatingIfNeeded: Int32(code)))
+        body.u32(xid)
+        body.u32(0)
+        body.u64(0)
+        body.raw(reason.data(using: .utf8) ?? Data())
+        return frame(type: .file, sequence: xid, body: body)
+    }
+
+    /// `kFileList` request. `page` starts at 0; an empty `path` asks for the
+    /// host's shared roots, and the reply to an empty path is still a normal
+    /// listing whose entries are the roots.
+    static func fileListFrame(xid: UInt32, page: UInt32, path: String) -> Data {
+        let body = fileHeader(op: .list, flags: 0, xid: xid, sequence: page, offset: 0)
+        var frameBody = body
+        frameBody.append(path.data(using: .utf8) ?? Data())
+        return frame(type: .file, sequence: xid, body: frameBody)
+    }
+
+    /// Decodes the fixed part of any FT_FILE body.
+    static func parseFileFrame(_ body: Data) -> QDSKFileFrame? {
+        var reader = QDSKReader(body)
+        guard let rawOp = reader.u16() else { return nil }
+        let isReply = (rawOp & fileReplyFlag) != 0
+        // Mask the reply bit before matching — see QDSK.fileReplyFlag.
+        let maskedOp = rawOp & ~fileReplyFlag
+        guard let op = QDSKFileOp(rawValue: maskedOp) else { return nil }
+        guard let flags = reader.u16(),
+              let xid = reader.u32(),
+              let sequence = reader.u32(),
+              let offset = reader.u64() else { return nil }
+        return QDSKFileFrame(op: op,
+                             isReply: isReply,
+                             flags: flags,
+                             xid: xid,
+                             sequence: sequence,
+                             offset: offset,
+                             tail: reader.rest())
+    }
+
+    /// `FileMsg.flags` carries the error code for `kFileError`, as int16.
+    static func fileErrorCode(flags: UInt16) -> Int32 {
+        return Int32(Int16(bitPattern: flags))
+    }
+
+    /// Decodes a `kFileList` reply body: 12-byte prefix, then `count` entries.
+    ///
+    /// `count` is treated as advisory. A truncated frame yields the entries that
+    /// did arrive rather than nothing, because a partial listing is still worth
+    /// showing and the caller can tell from `isLastPage` that another page is
+    /// coming.
+    static func parseFileListPage(_ body: Data) -> QDSKFileListPage? {
+        var reader = QDSKReader(body)
+        guard let result = reader.i32(),
+              let count = reader.u32(),
+              let page = reader.u32() else { return nil }
+
+        var entries: [QDSKFileEntry] = []
+        entries.reserveCapacity(Int(min(count, UInt32(fileListMaxEntries))))
+
+        var index: UInt32 = 0
+        while index < count {
+            guard let size = reader.u64(),
+                  let modified = reader.u64(),
+                  let nameLength = reader.u32(),
+                  let isDirectory = reader.u8(),
+                  reader.skip(3) else { break }
+            guard let nameBytes = reader.bytes(Int(nameLength)) else { break }
+            let name = String(data: nameBytes, encoding: .utf8) ?? ""
+            // A zero-length name is a protocol violation; skip the entry rather
+            // than emit a row the user cannot identify or act on.
+            if !name.isEmpty {
+                entries.append(QDSKFileEntry(name: name,
+                                             size: size,
+                                             modified: modified,
+                                             isDirectory: isDirectory != 0))
+            }
+            index += 1
+        }
+
+        return QDSKFileListPage(result: result, page: page, entries: entries)
+    }
+
+    /// Decodes a `kFileOpen` reply body.
+    static func parseFileOpenResponse(_ body: Data) -> QDSKFileOpenResponse? {
+        var reader = QDSKReader(body)
+        guard let result = reader.i32(),
+              let size = reader.u64(),
+              let modified = reader.u64() else { return nil }
+        return QDSKFileOpenResponse(result: result, size: size, modified: modified)
+    }
+
+    // ---- TERM -----------------------------------------------------------
+
+    /// The shared 16-byte `TermMsg` prefix.
+    ///
+    /// `len` is the tail byte count. For `start`, `resize` and `close` the tail
+    /// is empty **and `len` must be 0** — the host rejects a start/resize/close
+    /// that carries a body, which surfaces in the app as a terminal that
+    /// silently never appears.
+    private static func termHeader(op: QDSKTermOp,
+                                   columns: Int,
+                                   rows: Int,
+                                   sequence: UInt32,
+                                   payloadLength: Int) -> Data {
+        var body = QDSKWriter()
+        body.u16(op.rawValue)
+        body.u16(UInt16(clampCols(columns)))
+        body.u16(UInt16(clampRows(rows)))
+        body.u16(0)
+        body.u32(sequence)
+        body.u32(UInt32(max(0, payloadLength)))
+        return body.data
+    }
+
+    static func termStartFrame(columns: Int, rows: Int, sequence: UInt32) -> Data {
+        let body = termHeader(op: .start, columns: columns, rows: rows,
+                              sequence: sequence, payloadLength: 0)
+        return frame(type: .term, sequence: sequence, body: body)
+    }
+
+    static func termResizeFrame(columns: Int, rows: Int, sequence: UInt32) -> Data {
+        let body = termHeader(op: .resize, columns: columns, rows: rows,
+                              sequence: sequence, payloadLength: 0)
+        return frame(type: .term, sequence: sequence, body: body)
+    }
+
+    static func termCloseFrame(sequence: UInt32) -> Data {
+        let body = termHeader(op: .close, columns: 80, rows: 24,
+                              sequence: sequence, payloadLength: 0)
+        return frame(type: .term, sequence: sequence, body: body)
+    }
+
+    /// Keystrokes for the shell.
+    ///
+    /// The bytes are written to the pty verbatim — the host performs no newline
+    /// translation — so the caller decides between `\r` and `\n`. See
+    /// `QDSKTerminalKeys.enter`.
+    static func termInputFrame(sequence: UInt32, text: String) -> Data {
+        let payload = text.data(using: .utf8) ?? Data()
+        return termInputFrame(sequence: sequence, payload: payload)
+    }
+
+    static func termInputFrame(sequence: UInt32, payload: Data) -> Data {
+        let body = termHeader(op: .input, columns: 80, rows: 24,
+                              sequence: sequence, payloadLength: payload.count)
+        var frameBody = body
+        frameBody.append(payload)
+        return frame(type: .term, sequence: sequence, body: frameBody)
+    }
+
+    /// Decodes an FT_TERM body. `payload` may be empty for start/resize/close.
+    static func parseTermFrame(_ body: Data) -> QDSKTermFrame? {
+        var reader = QDSKReader(body)
+        guard let rawOp = reader.u16(),
+              let op = QDSKTermOp(rawValue: rawOp),
+              let columns = reader.u16(),
+              let rows = reader.u16(),
+              reader.skip(2),
+              let sequence = reader.u32(),
+              let declaredLength = reader.u32() else { return nil }
+        // `len` is a courtesy copy; the frame length is authoritative, so the
+        // smaller of the two wins and a lying header cannot read past the end.
+        let available = reader.rest()
+        let length = min(Int(declaredLength), available.count)
+        let payload = length > 0 ? available.prefix(length) : Data()
+        return QDSKTermFrame(op: op,
+                             columns: columns,
+                             rows: rows,
+                             sequence: sequence,
+                             payload: Data(payload))
+    }
+}
+
+// MARK: - Key byte sequences
+
+/// The literal bytes each key on the terminal bar sends.
+///
+/// Kept together so the bar's labels and its bytes cannot drift apart, and so
+/// the `\r`-not-`\n` decision is made once, in a named constant, with a comment.
+enum QDSKTerminalKeys {
+
+    static let escape = "\u{1B}"
+    static let tab = "\t"
+    static let controlC = "\u{03}"
+    static let controlD = "\u{04}"
+    static let controlZ = "\u{1A}"
+    static let arrowUp = "\u{1B}[A"
+    static let arrowDown = "\u{1B}[B"
+    static let arrowRight = "\u{1B}[C"
+    static let arrowLeft = "\u{1B}[D"
+
+    /// CR, not LF.
+    ///
+    /// The host writes these bytes straight into the pty with no translation.
+    /// Line feed alone moves the cursor down without returning it to column
+    /// zero, so a `\n` produces a staircase instead of a new line. CR is what a
+    /// real Return key emits, and the pty's `ICRNL` termios flag turns it into
+    /// the newline the shell reads.
+    static let enter = "\r"
+}
+
+// MARK: - SHA-256
+
+/// The host verifies a pushed file against the 32-byte digest carried in the
+/// `kFileClose` tail; a mismatch makes it delete the file. CryptoKit is the
+/// system implementation, so no hand-rolled round function is needed — but the
+/// digest has to be fed incrementally, because the file can be gigabytes and
+/// reading it into one `Data` would be a memory spike the device cannot take.
+struct QDSKSHA256 {
+
+    private var hasher = SHA256()
+
+    mutating func update(_ data: Data) {
+        hasher.update(data: data)
+    }
+
+    /// The 32 raw bytes, which is what `fileCloseFrame(digest:)` expects.
+    mutating func finalize() -> Data {
+        return Data(hasher.finalize())
+    }
+}
+

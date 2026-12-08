@@ -39,6 +39,11 @@ struct AppSettings: Equatable {
     /// Preferred behaviour for a two-finger tap. Kept as a stored property rather
     /// than a global so it survives app restarts with the rest of the settings.
     var twoFingerTapIsRightClick: Bool
+    /// Whether text the host puts on the remote clipboard is copied into the
+    /// local `UIPasteboard`. Defaults to on because that is the behaviour every
+    /// remote desktop client has, but it is genuinely surprising to some users
+    /// (it silently replaces whatever they had copied), so it is switchable.
+    var syncClipboardFromHost: Bool
 
     static let defaultHost = ""
     static let defaultPort: UInt16 = 5900
@@ -48,7 +53,8 @@ struct AppSettings: Equatable {
                            port: defaultPort,
                            password: "",
                            rememberPassword: false,
-                           twoFingerTapIsRightClick: true)
+                           twoFingerTapIsRightClick: true,
+                           syncClipboardFromHost: true)
     }
 }
 
@@ -64,6 +70,7 @@ enum SettingsStore {
     private static let portKey = "xlink.port"
     private static let rememberKey = "xlink.rememberPassword"
     private static let twoFingerKey = "xlink.twoFingerRightClick"
+    private static let syncClipboardKey = "xlink.syncClipboardFromHost"
 
     // Keychain coordinates for the optional saved password.
     private static let keychainService = "com.example.xlinkremote.password"
@@ -87,6 +94,12 @@ enum SettingsStore {
         if defaults.object(forKey: twoFingerKey) != nil {
             settings.twoFingerTapIsRightClick = defaults.bool(forKey: twoFingerKey)
         }
+        // Same marker trick as the two-finger preference: this one also defaults
+        // to TRUE, so a plain `bool(forKey:)` would read "never set" as "off" and
+        // silently disable clipboard sync for every existing install.
+        if defaults.object(forKey: syncClipboardKey) != nil {
+            settings.syncClipboardFromHost = defaults.bool(forKey: syncClipboardKey)
+        }
         if settings.rememberPassword {
             settings.password = loadPassword() ?? ""
         }
@@ -99,6 +112,7 @@ enum SettingsStore {
         defaults.set(Int(settings.port), forKey: portKey)
         defaults.set(settings.rememberPassword, forKey: rememberKey)
         defaults.set(settings.twoFingerTapIsRightClick, forKey: twoFingerKey)
+        defaults.set(settings.syncClipboardFromHost, forKey: syncClipboardKey)
 
         if settings.rememberPassword {
             savePassword(settings.password)

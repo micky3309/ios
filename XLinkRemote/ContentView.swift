@@ -30,7 +30,43 @@ struct ContentView: View {
     @State private var frameImage: CGImage?
     @State private var framebufferSize = CGSize.zero
     @State private var clipboardMessage: String?
-    @State private var showDisconnectConfirm = false
+
+    /// Latest telemetry snapshot from the connection. Written only by the
+    /// `onStats` callback, which `RFBConnection` always delivers on the main
+    /// queue, so this is never mutated from the network queue.
+    @State private var stats = RFBStats()
+
+    /// Which panel, if any, is open. A single optional rather than one `Bool`
+    /// per panel: two `Bool`s can both be true on the same run-loop turn, and
+    /// SwiftUI then presents one sheet and silently drops the other.
+    @State private var destination: RemoteDestination?
+
+    /// The QDSK (native-mode) channel handed to the power, file and terminal
+    /// panels.
+    ///
+    /// ============================ WHY IT IS UNAVAILABLE ===================
+    /// The panels speak the project's own QDSK protocol, and this build's live
+    /// connection is the RFB/VNC path (`RFBConnection` below) — there is no
+    /// native QDSK transport behind `QDSKChannel` in this target yet. Rather
+    /// than delete the panels or fake a connection, they are constructed with
+    /// `UnavailableChannel`, which reports `isConnected == false` and refuses to
+    /// send. Every panel checks the capability first and renders an explicit
+    /// "this needs a direct connection" state (with the feature's own
+    /// explanation), so the failure is visible and honest instead of a spinner
+    /// that never resolves.
+    ///
+    /// When a QDSK transport is added, this is the single line that changes:
+    /// hold it in an `@StateObject`/`@State` and pass the real channel down.
+    private let qdskChannel: QDSKChannel = UnavailableChannel()
+
+    /// The address actually dialled, captured at `startConnection`. Kept apart
+    /// from `settings.host` on purpose: the field is editable while a session is
+    /// live, and the panel must keep naming the machine that is on screen.
+    @State private var connectedHost = ""
+
+    /// When the current session became usable, for the panel's 连接时间 row.
+    /// Cleared when the session ends so a reconnect starts from zero.
+    @State private var connectedAt: Date?
 
     /// Held in a StateObject-like box so it is created exactly once and never
     /// re-created by a SwiftUI body re-evaluation.
@@ -59,12 +95,6 @@ struct ContentView: View {
             // and means a crash never loses a hand-typed IP address.
             SettingsStore.save(newValue)
         }
-        .confirmationDialog("断开远程桌面？",
-                            isPresented: $showDisconnectConfirm,
-                            titleVisibility: .visible) {
-            Button("断开", role: .destructive, action: stopConnection)
-            Button("继续连接", role: .cancel) {}
-        }
     }
 
     /// The remote screen is shown once frames are actually arriving, not merely
@@ -78,57 +108,82 @@ struct ContentView: View {
     // MARK: Remote screen
 
     private var remoteScreen: some View {
-        ZStack(alignment: .top) {
-            FramebufferRepresentable(
-                image: frameImage,
-                framebufferSize: framebufferSize,
-                twoFingerTapIsRightClick: settings.twoFingerTapIsRightClick,
-                connection: connection)
-
-            // A thin status strip rather than a full toolbar: it must not cover
-            // the remote content but also must always be reachable to disconnect.
-            HStack(spacing: 12) {
+        // Nothing in a ZStack that shifts layout: the framebuffer fills the
+        // display and both pieces of chrome are overlays. The old top strip is
+        // gone -- connection state is now an 8pt dot in the corner, which is all
+        // the remote screen needs once it is actually showing pixels.
+        FramebufferRepresentable(
+            image: frameImage,
+            framebufferSize: framebufferSize,
+            twoFingerTapIsRightClick: settings.twoFingerTapIsRightClick,
+            connection: connection)
+            .ignoresSafeArea()
+            .overlay(alignment: .topLeading) {
+                // Deliberately stateless-looking: a small dot, no text, no hit
+                // testing. Anything larger starts competing with the remote
+                // window's own title bar, and the full status is one tap away in
+                // the settings sheet.
                 Circle()
                     .fill(connectionState.color)
                     .frame(width: 8, height: 8)
-                Text(connectionState.label)
-                    .font(.caption)
-                    .lineLimit(1)
-                Spacer()
-                if let size = desktopSizeLabel {
-                    Text(size)
-                        .font(.system(.caption2, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                }
-                Button {
-                    showDisconnectConfirm = true
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.title3)
+                    .overlay(
+                        Circle().stroke(Color.black.opacity(0.35), lineWidth: 0.5)
+                    )
+                    .padding(.leading, 10)
+                    .padding(.top, 10)
+                    .allowsHitTesting(false)
+            }
+            .overlay(alignment: .bottomTrailing) {
+                // ONE control, expanding into the menu. The resting state is the
+                // same 44 pt circle the settings button used to be, so the
+                // remote picture loses no pixels to the new entries; they only
+                // exist while the stack is open. See `RemoteMenu` for why the
+                // stack grows upward in a column.
+                RemoteMenu(destination: $destination)
+            }
+            .overlay(alignment: .bottom) {
+                if let message = clipboardMessage {
+                    Text(message)
+                        .font(.caption)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .padding(.bottom, 24)
+                        .transition(.opacity)
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(.ultraThinMaterial)
-        }
-        .ignoresSafeArea()
-        .overlay(alignment: .bottom) {
-            if let message = clipboardMessage {
-                Text(message)
-                    .font(.caption)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .padding(.bottom, 24)
-                    .transition(.opacity)
+            .statusBarHidden(true)
+            // `.sheet(item:)` rather than `.sheet(isPresented:)`: with a single
+            // optional the panel identity is carried by the value, so switching
+            // straight from one panel to another cannot race on a Bool.
+            .sheet(item: $destination) { item in
+                RemotePanelHost(
+                    destination: item,
+                    channel: qdskChannel,
+                    stats: stats,
+                    settings: $settings,
+                    host: connectedHost,
+                    connectedAt: connectedAt,
+                    onSendClipboard: sendClipboardToHost,
+                    onDisconnect: disconnectFromPanel)
+                    // Modifiers go on the sheet *content*, not on the view that
+                    // presents it — on the presenter they are silently ignored.
+                    // Large-only: the terminal needs the height, and a
+                    // half-screen sheet would cut the pty down to a dozen rows.
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
             }
-        }
-        .statusBarHidden(true)
     }
 
-    private var desktopSizeLabel: String? {
-        guard framebufferSize.width > 0, framebufferSize.height > 0 else { return nil }
-        return "\(Int(framebufferSize.width))×\(Int(framebufferSize.height))"
+    /// Tearing the session down from inside the sheet.
+    ///
+    /// A plain method reference rather than a closure literal on purpose: the
+    /// sheet's `onDisconnect` is stored, i.e. escaping, and an escaping closure
+    /// literal would have to spell out `self.` for every `@State` it touches.
+    /// A function reference has no such requirement.
+    private func disconnectFromPanel() {
+        destination = nil
+        stopConnection()
     }
 
     // MARK: Connection wiring
@@ -143,15 +198,35 @@ struct ContentView: View {
         // storage is a shared reference box, so the writes still land.
         connection.onStateChange = { [self] state in
             self.connectionState = state
-            if case .failed(let message) = state {
+            switch state {
+            case .failed(let message):
                 self.appendLog("连接失败：\(message)")
-            }
-            if case .idle = state {
+                self.connectedAt = nil
+            case .idle:
                 // Leaving the remote screen: drop the last frame so the next
-                // session never briefly shows a stale desktop.
+                // session never briefly shows a stale desktop, and stop the
+                // panel's 连接时间 clock.
                 self.frameImage = nil
                 self.framebufferSize = .zero
+                self.connectedAt = nil
+                self.stats = RFBStats()
+                // Also closes any panel that was open: they all describe the
+                // session that just ended, so leaving one up over the connect
+                // form would be showing stale data for a dead connection.
+                self.destination = nil
+            case .connected:
+                // Stamped once per session. `.connected` is only assigned on the
+                // network queue and always produces exactly one callback, so this
+                // is not a per-frame write.
+                if self.connectedAt == nil { self.connectedAt = Date() }
+            default:
+                break
             }
+        }
+
+        connection.onStats = { [self] snapshot in
+            // Already on the main queue -- `RFBConnection` hops before calling.
+            self.stats = snapshot
         }
 
         connection.onFrame = { [self] image in
@@ -165,15 +240,18 @@ struct ContentView: View {
         }
 
         connection.onClipboard = { [self] text in
-            // Put it on the real system pasteboard -- that is what "clipboard"
-            // means to a user, and iOS gives no way to make it remote-only.
-            UIPasteboard.general.string = text
-            self.appendLog("已把远端剪贴板同步到本机（\(text.count) 字）")
-            self.clipboardMessage = "已同步远端剪贴板"
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [self] in
-                if self.clipboardMessage == "已同步远端剪贴板" {
-                    self.clipboardMessage = nil
-                }
+            // The switch is the whole point of this branch: writing
+            // `UIPasteboard.general` silently destroys whatever the user had
+            // copied locally, which is fine by default but must be optional.
+            if self.settings.syncClipboardFromHost {
+                UIPasteboard.general.string = text
+                self.appendLog("已把远端剪贴板同步到本机（\(text.count) 字）")
+                self.showClipboardToast("已同步远端剪贴板")
+            } else {
+                // Still logged, so the user can tell the difference between
+                // "the host sent nothing" and "I turned this off".
+                self.appendLog("远端剪贴板有内容（\(text.count) 字），"
+                               + "已按设置跳过写入本机")
             }
         }
 
@@ -199,6 +277,12 @@ struct ContentView: View {
         logLines.removeAll()
         appendLog("连接 \(host):\(settings.port)")
 
+        // Remember what was dialled, so the settings panel names the machine on
+        // screen even if the user edits the address field mid-session.
+        connectedHost = host
+        connectedAt = nil
+        stats = RFBStats()
+
         let configuration = RFBConnection.Configuration(
             host: host,
             port: settings.port,
@@ -211,6 +295,38 @@ struct ContentView: View {
         connectionState = .idle
         frameImage = nil
         framebufferSize = .zero
+        connectedAt = nil
+        stats = RFBStats()
+    }
+
+    /// Push the local pasteboard to the host. This is the entry point that was
+    /// missing: `sendClientCutText` existed since the first version but nothing
+    /// in the UI ever called it.
+    private func sendClipboardToHost() {
+        let text = UIPasteboard.general.string ?? ""
+        guard !text.isEmpty else {
+            appendLog("本机剪贴板是空的，没有可发送的内容")
+            showClipboardToast("本机剪贴板是空的")
+            return
+        }
+        connection?.sendClientCutText(text)
+        appendLog("已发送本机剪贴板到远端（\(text.count) 字）")
+        showClipboardToast("已发送剪贴板")
+    }
+
+    /// Transient capsule at the bottom of the remote screen.
+    ///
+    /// Replaces the inline `asyncAfter` that the clipboard callback used to
+    /// carry: the message is now set in one place, and the clear checks against
+    /// the same token it set, so a second toast that arrives inside the two
+    /// seconds is not cleared early by the first one's timer.
+    private func showClipboardToast(_ message: String) {
+        clipboardMessage = message
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [self] in
+            if self.clipboardMessage == message {
+                self.clipboardMessage = nil
+            }
+        }
     }
 
     private func appendLog(_ line: String) {

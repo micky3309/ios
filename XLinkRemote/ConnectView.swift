@@ -81,14 +81,13 @@ struct ConnectView: View {
 
                     Toggle("记住口令（存入钥匙串）",
                            isOn: $settings.rememberPassword)
-
-                    Toggle("双指轻点 = 右键",
-                           isOn: $settings.twoFingerTapIsRightClick)
                 } header: {
                     Text("服务器")
                 } footer: {
                     Text("口令默认不落盘。开启后存进 iOS 钥匙串，"
-                         + "只在本机、解锁时可用，不会同步到 iCloud。")
+                         + "只在本机、解锁时可用，不会同步到 iCloud；"
+                         + "关掉这一项会同时删掉已经存好的那一条，"
+                         + "下次启动需要重新输入。")
                 }
 
                 Section {

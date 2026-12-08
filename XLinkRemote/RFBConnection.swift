@@ -70,6 +70,57 @@ enum RFBConnectionState: Equatable {
     }
 }
 
+// MARK: - Statistics snapshot
+
+/// One second's worth of session telemetry, handed to the UI as a value.
+///
+/// ============================ WHY A PLAIN STRUCT ==========================
+/// The connection object owns all of its mutable state on `stateQueue`. If the
+/// settings panel read `framesReceived` / `bytesReceived` directly it would be
+/// reading them off the network queue, which is a data race even for an Int
+/// (and an outright crash for `Double` on 32-bit-aware paths). So the queue
+/// produces an immutable snapshot and the only channel to the UI is the
+/// `onStats` callback, which is always invoked on the main queue.
+///
+/// Every field has a default value, which gives this struct both a memberwise
+/// initializer and a no-argument `RFBStats()`. That matters at the call site:
+/// the counters are filled in one at a time on the network queue, and taking a
+/// zeroed value first keeps the accumulation code linear and reviewable.
+///
+/// `Equatable` is wanted rather than required: it lets a future observer use
+/// `.onChange(of: stats)` and skip redraws when nothing moved. Conformance is
+/// synthesised -- every stored property is a `Double`, `Int` or `String`. The
+/// settings panel does NOT rely on it: it just renders whatever snapshot the
+/// last `onStats` handed over.
+struct RFBStats: Equatable {
+    /// Frames delivered to the UI during the elapsed second.
+    var framesPerSecond: Double = 0
+    /// Inbound throughput for the same window, in kilobits per second. This is
+    /// the wire rate, not the decoded size: what a user cares about is how much
+    /// of the Wi-Fi link the remote desktop is eating.
+    var kilobitsPerSecond: Double = 0
+    /// Round trip of the most recent FramebufferUpdateRequest -> FramebufferUpdate.
+    var latencyMs: Double = 0
+    /// Time from "the update header was parsed" to "a composited frame was
+    /// handed to the UI" for the most recent update, in milliseconds. This is
+    /// decode + blit + CGImage creation, i.e. everything after the bytes have
+    /// arrived. It is what a user means by "the picture feels slow" when the
+    /// network is fine.
+    var frameLatencyMs: Double = 0
+    /// Which RFB encoding the most recent rect used: "Tight" or "Raw". We only
+    /// ever advertise those two, and the server picks per rect, so reporting
+    /// what actually arrived is more honest than echoing our SetEncodings.
+    var encodingLabel: String = "Raw"
+    /// Monotonic counter since the session started.
+    var framesReceived: Int = 0
+    /// Monotonic byte counter since the session started (all inbound bytes, not
+    /// only frame payloads: handshake and clipboard traffic are included, which
+    /// is what makes the number match what a network monitor shows).
+    var bytesReceived: Int = 0
+    var framebufferWidth: Int = 0
+    var framebufferHeight: Int = 0
+}
+
 // MARK: - Parsing phases
 
 /// Where the parser expects to be in the server's byte stream.
@@ -106,6 +157,9 @@ final class RFBConnection {
     var onClipboard: ((String) -> Void)?
     var onDesktopSize: ((Int, Int) -> Void)?
     var onLog: ((String) -> Void)?
+    /// Session telemetry, emitted at most about once per second. Always called
+    /// on the main queue with a fully-formed value -- see `RFBStats`.
+    var onStats: ((RFBStats) -> Void)?
 
     // MARK: Observable state
 
@@ -143,6 +197,32 @@ final class RFBConnection {
     private var framesReceived = 0
     private var bytesReceived = 0
 
+    // MARK: Statistics (stateQueue only)
+
+    /// When the outstanding `FramebufferUpdateRequest` was sent, if one is out.
+    ///
+    /// A single optional is sufficient because `awaitingUpdate` already enforces
+    /// one request in flight: the parser only clears that flag when it has the
+    /// reply whose header it is about to read, so a second request can never be
+    /// in flight while this is set.
+    private var pendingRequestDate: Date?
+
+    /// Start of the current one-second accounting window.
+    private var statsWindowStart = Date()
+    /// Frames delivered inside the current window (not the session total).
+    private var statsWindowFrames = 0
+    /// Bytes received inside the current window (not the session total).
+    private var statsWindowBytes = 0
+    /// Round trip of the last completed request/reply, kept until the next one so
+    /// a second that happens to contain no reply still reports the last value
+    /// instead of dropping to zero.
+    private var lastLatencyMs: Double = 0
+    /// When the update body started arriving, used for `frameLatencyMs`.
+    private var updateStartDate: Date?
+    private var lastFrameLatencyMs: Double = 0
+    /// "Tight" or "Raw", latched from the last decoded rect.
+    private var lastEncodingLabel = "Raw"
+
     // MARK: Lifecycle
 
     func connect(_ configuration: Configuration) {
@@ -158,6 +238,16 @@ final class RFBConnection {
             self.isClosed = false
             self.framesReceived = 0
             self.bytesReceived = 0
+            // Statistics start clean on every session: a rate carried over from
+            // the previous connection would show a phantom first second.
+            self.pendingRequestDate = nil
+            self.statsWindowStart = Date()
+            self.statsWindowFrames = 0
+            self.statsWindowBytes = 0
+            self.lastLatencyMs = 0
+            self.updateStartDate = nil
+            self.lastFrameLatencyMs = 0
+            self.lastEncodingLabel = "Raw"
             self.framebuffer = nil
             self.desktopWidth = 0
             self.desktopHeight = 0
@@ -195,6 +285,7 @@ final class RFBConnection {
             self.isStopping = true
             self.closeTransport()
             self.isClosed = true
+            self.pendingRequestDate = nil
             self.state = .idle
         }
     }
@@ -279,6 +370,7 @@ final class RFBConnection {
             self.stateQueue.async {
                 if let content = content, !content.isEmpty {
                     self.bytesReceived += content.count
+                    self.statsWindowBytes += content.count
                     self.rxBuffer.append(content)
                     self.pump()
                     // pump() may have closed us (protocol/decoding failure), or
@@ -584,15 +676,34 @@ final class RFBConnection {
             // ----------------------------------------------------- update header
             case .updateHeader:
                 guard available >= 3 else { return }
+                // ---- latency sample -------------------------------------
+                // This is the earliest point at which a reply is unambiguously
+                // identified: the 1-byte message type has already been consumed
+                // by `.messageType`, and these 3 bytes are the pad plus rect
+                // count that only a FramebufferUpdate carries. Measuring here
+                // rather than after the rects keeps the number a network round
+                // trip instead of a round trip plus decode time.
+                if let requested = pendingRequestDate {
+                    lastLatencyMs = Date().timeIntervalSince(requested) * 1000.0
+                    if lastLatencyMs < 0 { lastLatencyMs = 0 }
+                    pendingRequestDate = nil
+                }
                 let rectCount = Int(u16(at: 1))
                 skip(3)
+                // A static desktop answers with zero rects and therefore emits
+                // no frame; ticking here keeps fps/bandwidth/latency advancing
+                // at ~1 Hz even when nothing is being drawn.
+                publishStatsIfDue()
                 if rectCount == 0 {
                     // Legal "nothing changed". Ask again immediately so the
                     // request/reply loop keeps its cadence.
                     awaitingUpdate = false
+                    updateStartDate = nil
                     requestUpdate(incremental: true)
                     phase = .messageType
                 } else {
+                    // Body of a non-empty update: start the frame-latency clock.
+                    updateStartDate = Date()
                     phase = .rectHeader(remaining: rectCount)
                 }
                 madeProgress = true
@@ -625,6 +736,7 @@ final class RFBConnection {
 
                 switch header.encoding {
                 case RFBEncoding.raw:
+                    lastEncodingLabel = "Raw"
                     let needed = header.width * header.height * 4
                     guard available >= needed else { return }
                     guard let framebuffer = framebuffer else {
@@ -649,6 +761,7 @@ final class RFBConnection {
                     madeProgress = true
 
                 case RFBEncoding.tight:
+                    lastEncodingLabel = "Tight"
                     guard let framebuffer = framebuffer else {
                         failProtocol("内部错误：画面缓冲不存在")
                         return
@@ -968,6 +1081,11 @@ final class RFBConnection {
         writer.u16(UInt16(clamping: desktopWidth))
         writer.u16(UInt16(clamping: desktopHeight))
         awaitingUpdate = true
+        // Start of the round trip measured by `.updateHeader`. Set immediately
+        // before `send` rather than after, so the write itself is inside the
+        // measurement -- it is a few bytes to an already-open socket, so the
+        // difference is noise, but being on the correct side costs nothing.
+        pendingRequestDate = Date()
         send(writer.data, label: incremental ? "更新请求(增量)" : "更新请求(全量)")
     }
 
@@ -1038,12 +1156,69 @@ final class RFBConnection {
         guard let framebuffer = framebuffer, let image = framebuffer.makeImage() else {
             return
         }
+        // Everything after the bytes landed: decode into the buffer, blit, and
+        // the CGImage copy above. Measured before the main-queue hop so the
+        // number describes our work, not SwiftUI's scheduling.
+        if let started = updateStartDate {
+            lastFrameLatencyMs = Date().timeIntervalSince(started) * 1000.0
+            if lastFrameLatencyMs < 0 { lastFrameLatencyMs = 0 }
+            updateStartDate = nil
+        }
         framesReceived += 1
+        statsWindowFrames += 1
         DispatchQueue.main.async { [weak self] in
             self?.onFrame?(image)
         }
         if framesReceived % 120 == 0 {
             log("已收到 \(framesReceived) 帧，累计 \(bytesReceived / 1024) KB")
+        }
+        // Also tick here, so a stream that sends frames but whose update headers
+        // were somehow not sampled still produces a rate. `publishStatsIfDue`
+        // is time-gated, so calling it from both places cannot double-emit.
+        publishStatsIfDue()
+    }
+
+    // MARK: Statistics
+
+    /// Emit an `RFBStats` when at least one second of wall clock has gone by.
+    ///
+    /// ============================ WHY NO TIMER ==============================
+    /// A `DispatchSourceTimer` would need its own lifetime management (cancel on
+    /// disconnect, cancel on deinit, cancel before re-creating) and every one of
+    /// those is a leak or a double-fire waiting to happen. The connection already
+    /// has a natural heartbeat -- one request/reply pair per frame, plus the
+    /// zero-rect replies a static desktop still produces -- so checking elapsed
+    /// time at those points gives a >=1 Hz sample with no extra object. When the
+    /// session is genuinely silent (no reply at all) there is nothing to report
+    /// anyway, and the panel keeps showing the last snapshot.
+    ///
+    /// Always called on `stateQueue`.
+    private func publishStatsIfDue() {
+        let now = Date()
+        let elapsed = now.timeIntervalSince(statsWindowStart)
+        // 0.95 rather than 1.0: replies arrive at irregular intervals, and
+        // requiring a full second of slack would make the panel update at
+        // 0.5 Hz whenever the natural cadence is just under a second.
+        guard elapsed >= 0.95 else { return }
+
+        var snapshot = RFBStats()
+        snapshot.framesPerSecond = Double(statsWindowFrames) / elapsed
+        // bytes * 8 / 1000, not / 1024: "kbps" is conventionally decimal.
+        snapshot.kilobitsPerSecond = Double(statsWindowBytes) * 8.0 / elapsed / 1000.0
+        snapshot.latencyMs = lastLatencyMs
+        snapshot.frameLatencyMs = lastFrameLatencyMs
+        snapshot.encodingLabel = lastEncodingLabel
+        snapshot.framesReceived = framesReceived
+        snapshot.bytesReceived = bytesReceived
+        snapshot.framebufferWidth = desktopWidth
+        snapshot.framebufferHeight = desktopHeight
+
+        statsWindowStart = now
+        statsWindowFrames = 0
+        statsWindowBytes = 0
+
+        DispatchQueue.main.async { [weak self] in
+            self?.onStats?(snapshot)
         }
     }
 
