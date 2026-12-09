@@ -322,6 +322,10 @@ final class QDSKConnection: QDSKChannel {
             self.isStopping = false
             self.setAuthenticated(false)
             self.sawHello = false
+            // A new session starts with a fresh host encoder, so the first
+            // viewport of the new connection has to go out even when it matches
+            // the size the previous session ended on.
+            self.sentViewports.removeAll()
             // A reconnect must not inherit the previous session's held-button
             // state: it is diffed against the next mask, so a stale non-zero
             // value would fabricate a press — or worse, suppress a real one.
@@ -798,11 +802,38 @@ final class QDSKConnection: QDSKChannel {
            previous.width == finalWidth, previous.height == finalHeight {
             return
         }
+        // A genuinely new box supersedes the history: rotating A -> B -> A must
+        // reach the host both times, which a record of "everything ever sent"
+        // would otherwise swallow. The retry in `sendViewportIfKnown` only
+        // replays the CURRENT pending size, so dropping the history here cannot
+        // resurrect the old one.
+        sentViewports.removeAll()
         pendingViewport = (finalWidth, finalHeight)
         guard streamWidth > 0, streamHeight > 0 else { return }
+        guard !hasSentViewport(width: finalWidth, height: finalHeight) else { return }
+        sentViewports.insert(ViewportKey(width: finalWidth, height: finalHeight))
         let frame = QDSK.viewportFrame(width: finalWidth, height: finalHeight, fit: true)
         _ = write(frame)
         log("FT_VIEWPORT：\(finalWidth)x\(finalHeight)（FIT）")
+    }
+
+    /// True when the host already accepted this exact geometry.
+    ///
+    /// Records every size ever put on the wire this session, not just the last
+    /// one. The host answers an accepted `FT_VIEWPORT` with a fresh `FT_HELLO`,
+    /// and `.hello` calls back into the retry below; with a single-slot memory
+    /// a request sequence like A, B, A re-sends A and starts the ping-pong the
+    /// host-side dedupe has to absorb. Measuring here keeps the storm off the
+    /// wire in the first place. A genuine A, B, A rotation still reaches the
+    /// host, because `requestViewport` clears this set when the UI asks for a
+    /// different box (see its `pendingViewport` change check).
+    private func hasSentViewport(width: UInt16, height: UInt16) -> Bool {
+        sentViewports.contains(ViewportKey(width: width, height: height))
+    }
+
+    private struct ViewportKey: Hashable {
+        let width: UInt16
+        let height: UInt16
     }
 
     private func sendViewportIfKnown() {
@@ -812,6 +843,18 @@ final class QDSKConnection: QDSKChannel {
         // is the retry that makes the geometry actually take effect.
         guard let width = pendingViewport?.width,
               let height = pendingViewport?.height else { return }
+        // Never repeat a geometry the host has already taken.
+        //
+        // The host answers every accepted FT_VIEWPORT with a fresh FT_HELLO
+        // (it restarts the encoder), and `.hello` calls back into this method.
+        // Repeating the same size therefore closes a loop: HELLO -> VIEWPORT ->
+        // HELLO -> ... every ~150 ms. The encoder never finishes an access unit,
+        // the capture loop is torn down and rebuilt each round (`loop exited
+        // (quit=1 ...)`), the picture stays blank, and after 30 s without a
+        // healthy frame the virtual-display watchdog drops the session. The
+        // user sees "waiting for the first frame" and then a disconnect.
+        guard !hasSentViewport(width: width, height: height) else { return }
+        sentViewports.insert(ViewportKey(width: width, height: height))
         let frame = QDSK.viewportFrame(width: width, height: height, fit: true)
         _ = write(frame)
         log("FT_VIEWPORT 重发：\(width)x\(height)（FIT）")
@@ -893,6 +936,14 @@ final class QDSKConnection: QDSKChannel {
     /// The most recent geometry the UI asked for, kept so it can be replayed
     /// once the host is willing to accept it (i.e. after `FT_ACK`).
     private var pendingViewport: (width: UInt16, height: UInt16)?
+
+    /// Every geometry put on the wire this session. The host replies to each
+    /// accepted `FT_VIEWPORT` with a new `FT_HELLO`, and `.hello` retries the
+    /// pending request, so without this the two sides ping-pong forever and no
+    /// frame is ever produced. A set (rather than a single slot) covers the
+    /// A, B, A case. Cleared on reconnect and whenever the UI asks for a new
+    /// box.
+    private var sentViewports: Set<ViewportKey> = []
 
     /// Translates one VNC pointer event (absolute position + button mask) into a
     /// QDSK move plus any button transitions the mask implies.
