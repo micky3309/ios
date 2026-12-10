@@ -87,6 +87,10 @@ struct RemoteMenu: View {
     /// collapses when a panel opens.
     @Binding var destination: RemoteDestination?
 
+    /// Whether the software keyboard is up. The keyboard row reads this to show
+    /// its own state, and taps flip it.
+    @Binding var isKeyboardVisible: Bool
+
     /// Whether the stack is showing.
     @State private var isExpanded = false
 
@@ -109,6 +113,14 @@ struct RemoteMenu: View {
             VStack(alignment: .trailing, spacing: 12) {
 
                 if isExpanded {
+                    // First in the stack, so it sits closest to the anchor: the
+                    // keyboard is the entry used most often and the thumb
+                    // reaches the top row most comfortably.
+                    keyboardRow
+                        .transition(.asymmetric(
+                            insertion: .move(edge: .bottom).combined(with: .opacity),
+                            removal: .opacity))
+
                     ForEach(RemoteDestination.allCases) { item in
                         menuRow(item)
                             // The transition belongs on the ROW, not on the
@@ -192,16 +204,60 @@ struct RemoteMenu: View {
             .padding(.leading, 12)
             .padding(.trailing, 5)
             .padding(.vertical, 5)
-            .background(
-                Capsule().fill(Color.black.opacity(0.55))
-            )
-            .overlay(
-                Capsule().stroke(Color.white.opacity(0.10), lineWidth: 0.5)
-            )
-            .contentShape(Capsule())
+            .modifier(MenuRowCapsule())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("\(item.title)，\(item.subtitle)")
+    }
+
+    /// The software-keyboard entry. Deliberately not a `RemoteDestination`:
+    /// nothing presents here. It toggles the system keyboard over the picture,
+    /// so it belongs to the picture and not to the sheet machinery.
+    private var keyboardRow: some View {
+        Button {
+            collapse()
+            isKeyboardVisible.toggle()
+        } label: {
+            HStack(spacing: 10) {
+                VStack(alignment: .trailing, spacing: 1) {
+                    Text(isKeyboardVisible ? "收起键盘" : "键盘")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                    Text("本机打字，按键逐个发给远端")
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.65))
+                }
+
+                Image(systemName: isKeyboardVisible ? "keyboard.chevron.compact.down" : "keyboard")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 34, height: 34)
+                    .background(
+                        Circle().fill(Color.white.opacity(0.14))
+                    )
+            }
+            .modifier(MenuRowCapsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(isKeyboardVisible ? "收起键盘" : "键盘")
+        .accessibilityAddTraits(.isButton)
+    }
+
+    /// The capsule every row in the stack sits in.
+    private struct MenuRowCapsule: ViewModifier {
+        func body(content: Content) -> some View {
+            content
+                .padding(.leading, 12)
+                .padding(.trailing, 5)
+                .padding(.vertical, 5)
+                .background(
+                    Capsule().fill(Color.black.opacity(0.55))
+                )
+                .overlay(
+                    Capsule().stroke(Color.white.opacity(0.10), lineWidth: 0.5)
+                )
+                .contentShape(Capsule())
+        }
     }
 
     // MARK: Helpers

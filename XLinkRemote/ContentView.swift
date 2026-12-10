@@ -31,6 +31,11 @@ struct ContentView: View {
     @State private var framebufferSize = CGSize.zero
     @State private var clipboardMessage: String?
 
+    /// Whether the software keyboard is up. Owned here because the menu button
+    /// shows it and the picture has to make room for it; the framebuffer view
+    /// reports the transitions.
+    @State private var isKeyboardVisible = false
+
     /// Latest telemetry snapshot from the connection. Written only by the
     /// `onStats` callback, which `RFBConnection` always delivers on the main
     /// queue, so this is never mutated from the network queue.
@@ -176,6 +181,11 @@ struct ContentView: View {
             image: frameImage,
             framebufferSize: framebufferSize,
             twoFingerTapIsRightClick: settings.twoFingerTapIsRightClick,
+            displayScaling: settings.displayScaling,
+            isSoftwareKeyboardVisible: isKeyboardVisible,
+            onSoftwareKeyboardVisibilityChanged: { visible in
+                isKeyboardVisible = visible
+            },
             connection: connection,
             activeProtocol: activeProtocol,
             qdskConnection: qdskConnection)
@@ -201,7 +211,7 @@ struct ContentView: View {
                 // remote picture loses no pixels to the new entries; they only
                 // exist while the stack is open. See `RemoteMenu` for why the
                 // stack grows upward in a column.
-                RemoteMenu(destination: $destination)
+                RemoteMenu(destination: $destination, isKeyboardVisible: $isKeyboardVisible)
             }
             .overlay(alignment: .bottom) {
                 if let message = clipboardMessage {
@@ -544,6 +554,13 @@ private struct FramebufferRepresentable: UIViewRepresentable {
     var image: CGImage?
     var framebufferSize: CGSize
     var twoFingerTapIsRightClick: Bool
+    /// "适应" or "填充"; both preserve the aspect ratio.
+    var displayScaling: DisplayScaling
+    /// Whether the system keyboard is up. The wrapper reflects SwiftUI's value
+    /// onto the view so the two never disagree about what the menu shows.
+    var isSoftwareKeyboardVisible: Bool
+    /// Reports keyboard transitions back up, which the view cannot do itself.
+    var onSoftwareKeyboardVisibilityChanged: (Bool) -> Void
     var connection: RFBConnection?
     /// Which protocol the live session speaks.
     ///
@@ -565,6 +582,11 @@ private struct FramebufferRepresentable: UIViewRepresentable {
         let view = FramebufferView(frame: .zero)
         view.placeholderText = "等待第一帧…"
         installInputClosures(on: view)
+        // Not installed in `installInputClosures`: that runs on every body pass,
+        // and this closure has no connection to re-point at.
+        view.onKeyboardVisibilityChanged = { [self] visible in
+            self.onSoftwareKeyboardVisibilityChanged(visible)
+        }
         return view
     }
 
@@ -627,6 +649,10 @@ private struct FramebufferRepresentable: UIViewRepresentable {
         installInputClosures(on: uiView)
 
         uiView.twoFingerTapIsRightClick = twoFingerTapIsRightClick
+        uiView.displayScaling = displayScaling
+        // Idempotent, so calling it on every body pass is safe and is what makes
+        // the menu's keyboard entry work at all.
+        uiView.setSoftwareKeyboardVisible(isSoftwareKeyboardVisible)
         // Order matters: the size decides the layout, the image fills it.
         if uiView.framebufferSize != framebufferSize {
             uiView.framebufferSize = framebufferSize
@@ -635,8 +661,10 @@ private struct FramebufferRepresentable: UIViewRepresentable {
             uiView.framebufferImage = image
         }
         // A hardware keyboard only works while the view is first responder, and
-        // SwiftUI can steal focus on a body pass.
-        if !uiView.isFirstResponder, uiView.window != nil {
+        // SwiftUI can steal focus on a body pass. Skipped while the software
+        // keyboard owns focus: taking first responder back would dismiss it on
+        // the very next frame.
+        if !uiView.isFirstResponder, !uiView.isSoftwareKeyboardVisible, uiView.window != nil {
             _ = uiView.becomeFirstResponder()
         }
     }

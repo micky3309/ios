@@ -134,6 +134,23 @@ struct InputMapper {
         static let f12: UInt32 = 0xFFC9
     }
 
+    /// Keysym for a single character typed on the software keyboard.
+    ///
+    /// Same rules as the hardware path above -- printable ASCII is the character
+    /// code, control characters map to their named keysyms, and anything above
+    /// 0x7F uses X11's Unicode form -- but there is no `UIKey` to inspect, since
+    /// the soft keyboard only hands back text. Returns 0 for characters with no
+    /// keysym, which the caller drops.
+    static func keysym(forCharacter scalar: Unicode.Scalar) -> UInt32 {
+        let value = scalar.value
+        if value == 0x09 { return Keysym.tab }
+        if value == 0x0A || value == 0x0D { return Keysym.return }
+        if value == 0x7F || value == 0x08 { return Keysym.backSpace }
+        if value >= 0x20 && value <= 0x7E { return UInt32(value) }
+        if value > 0x7F { return 0x01000000 + UInt32(value) }
+        return 0
+    }
+
     /// Map a hardware key press to an X11 keysym.
     ///
     /// `characters` is what the key produced given the current modifier state;

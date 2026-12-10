@@ -64,6 +64,37 @@ enum RemoteProtocol: String, CaseIterable, Identifiable {
     }
 }
 
+/// How the remote picture is fitted into the tablet's screen.
+///
+/// Both modes scale x and y by the SAME factor, and that is the whole point of
+/// the type: stretching one axis to fill the glass flattens the Windows taskbar
+/// and widens every glyph, which is worse than either black bars or a little
+/// cropping. The choice is only about what happens to the leftover space.
+enum DisplayScaling: String, CaseIterable, Identifiable {
+    /// Whole desktop visible, letterboxed.
+    case fit
+    /// Whole screen used, edges cropped, still uniform scale.
+    case fill
+
+    var id: String { return rawValue }
+
+    var title: String {
+        switch self {
+        case .fit: return "适应 · 留黑边"
+        case .fill: return "填充 · 裁边"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .fit:
+            return "完整显示整个桌面，屏幕比例不一致时上下或左右留黑边。"
+        case .fill:
+            return "画面等比放大到铺满屏幕，超出部分被裁掉，适合只关心中间区域时使用。"
+        }
+    }
+}
+
 /// Connection settings shared between the UI and the connection object.
 ///
 /// `Equatable` is not decoration: `ContentView` persists on
@@ -86,6 +117,11 @@ struct AppSettings: Equatable {
     /// remote desktop client has, but it is genuinely surprising to some users
     /// (it silently replaces whatever they had copied), so it is switchable.
     var syncClipboardFromHost: Bool
+    /// How the remote picture is fitted into this device's screen. Defaults to
+    /// "适应" -- a remote desktop whose taskbar is off the bottom edge reads as a
+    /// broken picture, while black bars read as "a wider desktop than this
+    /// screen", which is exactly what is happening.
+    var displayScaling: DisplayScaling
 
     static let defaultHost = ""
     static let defaultPort: UInt16 = 47891
@@ -97,7 +133,8 @@ struct AppSettings: Equatable {
                            rememberPassword: false,
                            remoteProtocol: .qdsk,
                            twoFingerTapIsRightClick: true,
-                           syncClipboardFromHost: true)
+                           syncClipboardFromHost: true,
+                           displayScaling: .fit)
     }
 }
 
@@ -115,6 +152,7 @@ enum SettingsStore {
     private static let twoFingerKey = "xlink.twoFingerRightClick"
     private static let syncClipboardKey = "xlink.syncClipboardFromHost"
     private static let protocolKey = "xlink.remoteProtocol"
+    private static let displayScalingKey = "xlink.displayScaling"
 
     // Keychain coordinates for the optional saved password.
     private static let keychainService = "com.example.xlinkremote.password"
@@ -155,6 +193,12 @@ enum SettingsStore {
         if settings.rememberPassword {
             settings.password = loadPassword() ?? ""
         }
+        // `fit` is the default, so an absent key needs no marker trick: falling
+        // back to it is what a fresh install should show anyway.
+        if let raw = defaults.string(forKey: displayScalingKey),
+           let chosen = DisplayScaling(rawValue: raw) {
+            settings.displayScaling = chosen
+        }
         return settings
     }
 
@@ -166,6 +210,7 @@ enum SettingsStore {
         defaults.set(settings.twoFingerTapIsRightClick, forKey: twoFingerKey)
         defaults.set(settings.syncClipboardFromHost, forKey: syncClipboardKey)
         defaults.set(settings.remoteProtocol.rawValue, forKey: protocolKey)
+        defaults.set(settings.displayScaling.rawValue, forKey: displayScalingKey)
 
         if settings.rememberPassword {
             savePassword(settings.password)

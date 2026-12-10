@@ -92,6 +92,7 @@ struct SettingsPanel: View {
         NavigationStack {
             List {
                 networkSection
+                displaySection
                 actionSection
             }
             .listStyle(.insetGrouped)
@@ -142,7 +143,26 @@ struct SettingsPanel: View {
         }
     }
 
-    // MARK: - Section 2: actions
+    // MARK: - Section 2: picture fitting
+
+    private var displaySection: some View {
+        Section {
+            Picker("画面", selection: $settings.displayScaling) {
+                ForEach(DisplayScaling.allCases) { scaling in
+                    Text(scaling.title).tag(scaling)
+                }
+            }
+            .pickerStyle(.segmented)
+        } header: {
+            Text("画面")
+        } footer: {
+            Text("两种方式都不改变画面比例。「适应」把整块桌面放进屏幕，"
+                 + "上下或左右留黑边；「填充」铺满屏幕，桌面边缘会被裁掉一圈。"
+                 + "切换即时生效，不重连、不重开编码器。")
+        }
+    }
+
+    // MARK: - Section 3: actions
 
     private var actionSection: some View {
         Section {

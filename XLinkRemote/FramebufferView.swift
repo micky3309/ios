@@ -43,6 +43,10 @@ final class FramebufferView: UIView {
     var onPointer: ((UInt8, Int, Int) -> Void)?
     var onKey: ((UInt32, Bool) -> Void)?
     var onLocalSize: ((CGSize) -> Void)?
+    /// Fired when the iOS software keyboard shows or hides. The SwiftUI side
+    /// keeps a flag of its own so the keyboard button can reflect the real
+    /// state, including when the system hides the keyboard on its own.
+    var onKeyboardVisibilityChanged: ((Bool) -> Void)?
 
     /// Where the remote image is drawn, in view coordinates. Recomputed on every
     /// layout pass and every frame so touches map through exactly what the user
@@ -77,12 +81,43 @@ final class FramebufferView: UIView {
     private let imageLayer = CALayer()
     private let placeholderLayer = CATextLayer()
 
+    /// Relay for the software keyboard: an invisible one-point text field that
+    /// can become first responder and raise the system keyboard.
+    ///
+    /// Making the framebuffer itself `UIKeyInput` would pop the keyboard the
+    /// moment it becomes first responder at launch, which a remote desktop
+    /// should never do unasked. The field is first responder only while the
+    /// keyboard is up; the framebuffer keeps the hardware-keyboard path the
+    /// rest of the time.
+    private let keyboardProxy = UITextField()
+
     // MARK: Input state
 
     private var pointerState = PointerState()
     private var mapper = InputMapper()
     /// True when the settings ask for a two-finger tap to mean right click.
     var twoFingerTapIsRightClick = true
+
+    /// How the remote image is fitted into the view. Both modes use a single
+    /// scale factor for x and y; see `DisplayScaling`.
+    var displayScaling: DisplayScaling = .fit {
+        didSet {
+            if displayScaling != oldValue {
+                updateImageRect()
+            }
+        }
+    }
+
+    /// Points of the bottom edge covered by the software keyboard. The picture
+    /// is laid out in the space above it rather than under it, so the field the
+    /// user is typing into stays visible.
+    var keyboardInset: CGFloat = 0 {
+        didSet {
+            if keyboardInset != oldValue {
+                updateImageRect()
+            }
+        }
+    }
 
     /// Tracks whether a single-finger drag is currently holding the left button.
     private var leftButtonDown = false
@@ -117,9 +152,16 @@ final class FramebufferView: UIView {
         // iPad's screen differs from the desktop's resolution.
         imageLayer.magnificationFilter = .nearest
         imageLayer.minificationFilter = .linear
-        imageLayer.contentsGravity = .resize
+        // `.resizeAspect` is a second line of defence against a stretched
+        // picture: even if the layer's frame ever disagreed with the bitmap's
+        // aspect ratio for a frame, Core Animation letterboxes instead of
+        // scaling x and y independently.
+        imageLayer.contentsGravity = .resizeAspect
         imageLayer.backgroundColor = UIColor.black.cgColor
         layer.addSublayer(imageLayer)
+        // "填充" mode draws the layer larger than the view; it must be cropped at
+        // the screen edge rather than spilling over it.
+        clipsToBounds = true
 
         placeholderLayer.string = placeholderText
         placeholderLayer.fontSize = 15
@@ -130,12 +172,67 @@ final class FramebufferView: UIView {
 
         isMultipleTouchEnabled = true
         setupGestures()
+
+        // The software-keyboard relay. It has to be in the hierarchy to become
+        // first responder, and it must never be visible or take up space.
+        keyboardProxy.delegate = self
+        keyboardProxy.alpha = 0
+        keyboardProxy.backgroundColor = .clear
+        keyboardProxy.autocorrectionType = .no
+        keyboardProxy.autocapitalizationType = .none
+        keyboardProxy.spellCheckingType = .no
+        keyboardProxy.smartQuotesType = .no
+        keyboardProxy.smartDashesType = .no
+        keyboardProxy.smartInsertDeleteType = .no
+        keyboardProxy.returnKeyType = .default
+        keyboardProxy.isAccessibilityElement = false
+        addSubview(keyboardProxy)
+        observeKeyboardFrame()
+    }
+
+    deinit {
+        if let observer = keyboardFrameObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    // MARK: Software-keyboard geometry
+
+    private var keyboardFrameObserver: NSObjectProtocol?
+
+    /// Follows the system keyboard so the picture can shrink out of its way.
+    ///
+    /// A notification rather than `keyboardLayoutGuide` because this view manages
+    /// a CALayer subtree, not Auto Layout, and reading the guide would mean
+    /// constraining to it. `.keyboardWillChangeFrame` also covers rotation and
+    /// the interactive dismiss drag, which `willShow`/`willHide` miss.
+    private func observeKeyboardFrame() {
+        keyboardFrameObserver = NotificationCenter.default.addObserver(
+            forName: UIResponder.keyboardWillChangeFrameNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let self = self, let window = self.window else { return }
+            let screenFrame = (notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey]
+                as? NSValue)?.cgRectValue
+            guard let frame = screenFrame, frame.height > 0 else {
+                self.keyboardInset = 0
+                return
+            }
+            let inView = self.convert(frame, from: window)
+            let covered = max(0, self.bounds.maxY - inView.minY)
+            // Clamped to 60% of the view: a keyboard is allowed to take most of
+            // the screen, but never all of it, so the picture cannot end up with
+            // a zero-height slot.
+            self.keyboardInset = min(covered, self.bounds.height * 0.6)
+        }
     }
 
     // MARK: Layout
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        keyboardProxy.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
         updateImageRect()
         onLocalSize?(bounds.size)
     }
@@ -155,8 +252,28 @@ final class FramebufferView: UIView {
             CATransaction.commit()
         }
 
-        guard framebufferSize.width > 0, framebufferSize.height > 0,
-              bounds.width > 0, bounds.height > 0 else {
+        // The decoded bitmap's own pixel size is the truth about the stream: for
+        // a moment after a viewport change the announced `framebufferSize` and
+        // the image in flight disagree, and laying out to the wrong one is
+        // exactly how a picture ends up stretched.
+        let contentSize: CGSize
+        if let image = framebufferImage, image.width > 0, image.height > 0 {
+            contentSize = CGSize(width: CGFloat(image.width), height: CGFloat(image.height))
+        } else {
+            contentSize = framebufferSize
+        }
+
+        // The area the picture may occupy: everything except the strip covered
+        // by the software keyboard. Insetting here rather than shrinking
+        // `bounds` is deliberate -- `bounds` also decides the viewport request,
+        // and changing it would restart the host encoder every time the
+        // keyboard opens or closes.
+        let available = CGRect(x: 0, y: 0,
+                               width: bounds.width,
+                               height: max(0, bounds.height - keyboardInset))
+
+        guard contentSize.width > 0, contentSize.height > 0,
+              available.width > 0, available.height > 0 else {
             imageRect = .zero
             imageLayer.frame = .zero
             placeholderLayer.frame = bounds
@@ -164,24 +281,33 @@ final class FramebufferView: UIView {
             return
         }
 
-        let scaleX = bounds.width / framebufferSize.width
-        let scaleY = bounds.height / framebufferSize.height
-        // min() = aspect fit, which keeps the whole desktop visible. Cropping
-        // (max) would hide Windows' taskbar on a mismatched aspect ratio, and
-        // for a remote desktop "see everything" beats "fill the glass".
-        let scale = min(scaleX, scaleY)
-        let drawWidth = (framebufferSize.width * scale).rounded(.down)
-        let drawHeight = (framebufferSize.height * scale).rounded(.down)
-        let originX = ((bounds.width - drawWidth) / 2).rounded(.down)
-        let originY = ((bounds.height - drawHeight) / 2).rounded(.down)
+        let scaleX = available.width / contentSize.width
+        let scaleY = available.height / contentSize.height
+        // One factor for both axes, always. `fit` keeps the whole desktop
+        // visible (letterboxed); `fill` uses the whole glass (cropped at the
+        // edges). Neither changes the aspect ratio of what is drawn, because a
+        // stretched remote desktop is not a smaller version of the desktop --
+        // it is a different picture, with a flattened taskbar and widened
+        // glyphs.
+        let scale: CGFloat
+        switch displayScaling {
+        case .fit:  scale = min(scaleX, scaleY)
+        case .fill: scale = max(scaleX, scaleY)
+        }
+        let drawWidth = (contentSize.width * scale).rounded(.down)
+        let drawHeight = (contentSize.height * scale).rounded(.down)
+        let originX = (available.midX - drawWidth / 2).rounded(.down)
+        let originY = (available.midY - drawHeight / 2).rounded(.down)
 
         imageRect = CGRect(x: originX, y: originY, width: drawWidth, height: drawHeight)
         imageLayer.frame = imageRect
-        placeholderLayer.frame = bounds
+        placeholderLayer.frame = available
         placeholderLayer.isHidden = framebufferImage != nil
 
-        mapper.framebufferWidth = Int(framebufferSize.width)
-        mapper.framebufferHeight = Int(framebufferSize.height)
+        // Touch coordinates are stream pixels, and the stream is what the bitmap
+        // holds, so the mapper follows the bitmap rather than the announced size.
+        mapper.framebufferWidth = Int(contentSize.width)
+        mapper.framebufferHeight = Int(contentSize.height)
     }
 
     // MARK: Coordinate mapping
@@ -352,13 +478,49 @@ final class FramebufferView: UIView {
 
     // MARK: Hardware keyboard
 
+    /// True while the system keyboard is up.
+    var isSoftwareKeyboardVisible: Bool { return keyboardProxy.isFirstResponder }
+
+    /// Show or hide the software keyboard. Idempotent on purpose: the SwiftUI
+    /// wrapper calls it on body passes, and a toggle there would flip twice.
+    func setSoftwareKeyboardVisible(_ visible: Bool) {
+        guard isSoftwareKeyboardVisible != visible else { return }
+        if visible {
+            keyboardProxy.text = nil
+            keyboardProxy.becomeFirstResponder()
+        } else {
+            keyboardProxy.resignFirstResponder()
+        }
+    }
+
+    /// Send one keystroke: press then release, because RFB has no other form and
+    /// the host needs the release or the key repeats forever.
+    private func send(keysym: UInt32) {
+        onKey?(keysym, true)
+        onKey?(keysym, false)
+    }
+
+    /// Send a typed string as keystrokes. A multi-scalar grapheme (an emoji, for
+    /// instance) yields more than one keysym, which is the best RFB can do: the
+    /// protocol has no text-input channel.
+    private func send(text: String) {
+        for scalar in text.unicodeScalars {
+            let symbol = InputMapper.keysym(forCharacter: scalar)
+            if symbol != 0 {
+                send(keysym: symbol)
+            }
+        }
+    }
+
     override var canBecomeFirstResponder: Bool { return true }
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
         // Hardware key events only reach us while we are first responder. The
         // SwiftUI wrapper asks for this when a connection becomes active.
-        if window != nil {
+        // Not while the software keyboard owns focus: stealing it back would
+        // dismiss the keyboard the user just asked for.
+        if window != nil, !isSoftwareKeyboardVisible {
             _ = becomeFirstResponder()
         }
     }
@@ -428,5 +590,43 @@ final class FramebufferView: UIView {
             onKey?(keysym, false)
         }
         super.pressesCancelled(presses, with: event)
+    }
+}
+
+// MARK: - Software keyboard relay
+
+/// The hidden field relays edits as keystrokes rather than text characters:
+/// every callback translates to keysyms and then refuses the edit, so the field
+/// never accumulates content. That matters because a populated field brings
+/// auto-correction and predictive text with it, and both would silently rewrite
+/// what reaches the host.
+extension FramebufferView: UITextFieldDelegate {
+
+    func textField(_ textField: UITextField,
+                   shouldChangeCharactersIn range: NSRange,
+                   replacementString string: String) -> Bool {
+        if string.isEmpty {
+            // An empty replacement is the delete key.
+            send(keysym: InputMapper.Keysym.backSpace)
+        } else {
+            send(text: string)
+        }
+        return false
+    }
+
+    func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+        send(keysym: InputMapper.Keysym.return)
+        return false
+    }
+
+    func textFieldDidBeginEditing(_ textField: UITextField) {
+        onKeyboardVisibilityChanged?(true)
+    }
+
+    func textFieldDidEndEditing(_ textField: UITextField) {
+        onKeyboardVisibilityChanged?(false)
+        // Hand the hardware-keyboard path its first responder back; while the
+        // field owned it, `pressesBegan` never reached this view.
+        _ = becomeFirstResponder()
     }
 }
