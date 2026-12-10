@@ -1,0 +1,573 @@
+﻿import Foundation
+
+// MARK: - Account API models
+//
+// Field names follow the panel's HTTP API (qtun `internal/webui/accounts.go`,
+// documented in ACCOUNT-TUNNELS-API.md and mirrored by the Android client). The
+// panel is self-hosted and has changed shape between releases, so every parser
+// below tolerates the alternate spellings instead of failing the whole list on
+// one renamed key. A client that throws "无法解析服务器响应" because the server
+// said `device_name` instead of `name` is indistinguishable, on the phone, from
+// a broken network.
+
+struct AccountUser {
+    var id: String?
+    var name: String?
+    var role: String?
+
+    var displayName: String {
+        if let name, !name.isEmpty { return name }
+        if let id, !id.isEmpty { return "用户 \(id)" }
+        return "已登录"
+    }
+}
+
+struct DeviceService {
+    var name: String?
+    var proto: String?
+    var remotePort: UInt16?
+    var serviceId: String?
+    var gatewayReady: Bool?
+
+    /// What the panel expects in the `service` field of /api/v1/connect.
+    var key: String? {
+        if let serviceId, !serviceId.isEmpty { return serviceId }
+        if let name, !name.isEmpty { return name }
+        if let proto, !proto.isEmpty { return proto }
+        return nil
+    }
+
+    var label: String {
+        if let name, !name.isEmpty { return name }
+        if let proto, !proto.isEmpty { return proto.uppercased() }
+        return "服务"
+    }
+
+    var isDesktop: Bool {
+        let p = (proto ?? "").lowercased()
+        let n = (name ?? "").lowercased()
+        return p == "qdsk" || n.contains("desk") || n.contains("桌面")
+    }
+
+    var detail: String {
+        var parts: [String] = []
+        if let proto, !proto.isEmpty { parts.append(proto.uppercased()) }
+        if let remotePort { parts.append(":\(remotePort)") }
+        return parts.joined(separator: " ")
+    }
+}
+
+struct RemoteDevice {
+    var id: String
+    var name: String
+    var online: Bool
+    var services: [DeviceService]
+
+    var displayName: String { name.isEmpty ? "设备 \(id.prefix(8))" : name }
+
+    var desktopService: DeviceService? {
+        services.first(where: { $0.isDesktop }) ?? services.first
+    }
+}
+
+struct AccountTunnel {
+    var deviceId: String?
+    var name: String
+    var proto: String?
+    var remotePort: UInt16?
+    var serviceId: String?
+    var online: Bool
+}
+
+/// What /api/v1/connect handed back. Only the fields iOS can actually use are
+/// modelled: `ticket`/`cert_sha256` describe the QUIC gateway, which the iOS
+/// client does not speak, so they are parsed but never thrown away silently —
+/// their absence from a resolved target is reported to the user instead.
+struct ConnectTicket {
+    var host: String?
+    var remotePort: UInt16?
+    var code: String?
+    var serviceName: String?
+    var gatewayHost: String?
+    var gatewayPort: UInt16?
+}
+
+// MARK: - Errors
+
+enum AccountError: LocalizedError {
+    case needLogin
+    case message(String)
+    case needServer
+    case badServer
+    case unauthorized
+    case noDevice
+    case noService
+    case noCode
+    case noDirectRoute(service: String, gateway: String?)
+    case http(status: Int, message: String)
+    case network(String)
+    case decoding(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .needLogin:
+            return "请先登录账号"
+        case let .message(text):
+            return text
+        case .needServer:
+            return "请先填写面板地址"
+        case .badServer:
+            return "面板地址无效，示例：https://panel.example.com"
+        case .unauthorized:
+            return "登录已失效，请重新登录"
+        case .noDevice:
+            return "账号下没有在线的设备"
+        case .noService:
+            return "该设备没有可连接的桌面服务"
+        case .noCode:
+            return "连接码必须是 6 位数字"
+        case let .noDirectRoute(service, gateway):
+            var text = "服务端没有返回「\(service)」的直连地址。iOS 端没有隧道转发，请改用「地址 + 端口」连接。"
+            if let gateway, !gateway.isEmpty {
+                text += "\n网关：\(gateway)：iOS 版暂不支持经网关转发。"
+            }
+            return text
+        case let .http(status, message):
+            let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "服务器返回 HTTP \(status)" : "\(trimmed)（HTTP \(status)）"
+        case let .network(message):
+            return "网络错误：\(message)"
+        case let .decoding(message):
+            return "无法解析服务器响应：\(message)"
+        }
+    }
+}
+
+// MARK: - Keychain / defaults storage
+
+enum AccountKeychain {
+    private static let service = "com.example.xlinkremote.account"
+
+    static func set(_ value: String?, account: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        SecItemDelete(query as CFDictionary)
+        guard let value, !value.isEmpty,
+              let data = value.data(using: .utf8) else { return }
+        var add = query
+        add[kSecValueData as String] = data
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        SecItemAdd(add as CFDictionary, nil)
+    }
+
+    static func get(account: String) -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+}
+
+// MARK: - Client
+
+/// Minimal async client for the account/device/connect endpoints.
+///
+/// Only what the pre-connect shell needs is implemented: sign in, refresh,
+/// sign out, list devices, list tunnels, request a connect ticket. Screen
+/// streaming itself still goes through QDSKConnection, so this type never
+/// touches the session.
+struct AccountClient {
+
+    private let base: URL
+    private var accessToken: String?
+    private var refreshToken: String?
+
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 25
+        config.waitsForConnectivity = false
+        return URLSession(configuration: config)
+    }()
+
+    init(server: URL, accessToken: String? = nil, refreshToken: String? = nil) {
+        self.base = server
+        self.accessToken = accessToken
+        self.refreshToken = refreshToken
+    }
+
+    var serverURL: URL { base }
+    var currentAccessToken: String? { accessToken }
+    var currentRefreshToken: String? { refreshToken }
+
+    /// `URL.appendingPathComponent` percent-encodes the slashes in "/api/v1/x"
+    /// on some Foundation versions, so the path is joined by hand.
+    private func url(for path: String) -> URL {
+        var root = base.absoluteString
+        while root.hasSuffix("/") { root.removeLast() }
+        let suffix = path.hasPrefix("/") ? path : "/" + path
+        return URL(string: root + suffix) ?? base
+    }
+
+    // MARK: Server parsing
+
+    /// Accepts what users actually paste: a bare host, an https URL with a path,
+    /// or the panel's printed `http://host:8080/`.
+    static func parseServer(_ raw: String) -> URL? {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+
+        var scheme = "https"
+        for candidate in ["https://", "http://", "quic://", "udp://"] {
+            if text.lowercased().hasPrefix(candidate) {
+                scheme = candidate.hasPrefix("https") ? "https" : "http"
+                text = String(text.dropFirst(candidate.count))
+                break
+            }
+        }
+        // Drop path/query: the API root is fixed, and a pasted "/ui" suffix
+        // would otherwise turn every request into a 404.
+        if let slash = text.firstIndex(where: { $0 == "/" || $0 == "?" }) {
+            text = String(text[..<slash])
+        }
+        guard !text.isEmpty else { return nil }
+
+        var host = text
+        var port: Int?
+        // Split on the last colon only when the leftover is a number: a
+        // bracketless IPv6 literal has many colons and none of them is a port.
+        if let colon = text.lastIndex(of: ":") {
+            let maybePort = String(text[text.index(after: colon)...])
+            let head = String(text[..<colon])
+            if let value = Int(maybePort), value > 0, value <= 65535,
+               !head.isEmpty, !head.contains(":") {
+                host = head
+                port = value
+            }
+        }
+        guard !host.isEmpty else { return nil }
+
+        var components = URLComponents()
+        components.scheme = scheme
+        components.host = host
+        components.port = port ?? (scheme == "https" ? 443 : 8080)
+        guard let url = components.url else { return nil }
+        return url
+    }
+
+    // MARK: Auth
+
+    mutating func login(username: String, password: String) async throws -> AccountUser? {
+        let body = ["username": username, "password": password]
+        let (json, _) = try await send(
+            path: "/api/v1/accounts/login",
+            method: "POST",
+            body: body,
+            authorized: false,
+            allowRefresh: false)
+        guard let payload = AccountClient.dictionary(json) else {
+            throw AccountError.decoding("登录响应不是对象")
+        }
+        let container = AccountClient.dictionary(payload["data"]) ?? payload
+        guard let access = AccountClient.string(container["access_token"])
+            ?? AccountClient.string(container["token"]) else {
+            throw AccountError.decoding("登录响应里没有 access_token")
+        }
+        accessToken = access
+        refreshToken = AccountClient.string(container["refresh_token"])
+            ?? AccountClient.string(payload["refresh_token"])
+        if let user = AccountClient.dictionary(container["user"])
+            ?? AccountClient.dictionary(payload["user"]) {
+            return AccountUser(
+                id: AccountClient.string(user["id"]),
+                name: AccountClient.string(user["name"])
+                    ?? AccountClient.string(user["display_name"]),
+                role: AccountClient.string(user["role"]))
+        }
+        return nil
+    }
+
+    mutating func refresh() async throws {
+        guard let token = refreshToken, !token.isEmpty else {
+            throw AccountError.unauthorized
+        }
+        let (json, _) = try await send(
+            path: "/api/v1/accounts/refresh",
+            method: "POST",
+            body: ["refresh_token": token],
+            authorized: false,
+            allowRefresh: false)
+        guard let payload = AccountClient.dictionary(json) else {
+            throw AccountError.decoding("刷新响应不是对象")
+        }
+        let container = AccountClient.dictionary(payload["data"]) ?? payload
+        guard let access = AccountClient.string(container["access_token"])
+            ?? AccountClient.string(container["token"]) else {
+            throw AccountError.unauthorized
+        }
+        accessToken = access
+        if let next = AccountClient.string(container["refresh_token"]) {
+            refreshToken = next
+        }
+    }
+
+    func logout() async throws {
+        // A failed logout is not worth blocking the UI over: the local tokens
+        // are cleared either way, and a server that is down cannot revoke them
+        // from here anyway.
+        _ = try? await send(path: "/api/v1/accounts/logout",
+                            method: "POST",
+                            body: nil,
+                            authorized: true,
+                            allowRefresh: false)
+    }
+
+    // MARK: Directory
+
+    mutating func devices() async throws -> [RemoteDevice] {
+        let (json, _) = try await send(path: "/api/v1/devices",
+                                       method: "GET",
+                                       body: nil,
+                                       authorized: true,
+                                       allowRefresh: true)
+        let list = AccountClient.array(json)
+            ?? AccountClient.array(AccountClient.dictionary(json)?["devices"])
+            ?? AccountClient.array(AccountClient.dictionary(json)?["data"])
+        guard let raw = list else { throw AccountError.decoding("设备列表不是数组") }
+        return raw.compactMap { item -> RemoteDevice? in
+            guard let dict = AccountClient.dictionary(item) else { return nil }
+            let id = AccountClient.string(dict["id"])
+                ?? AccountClient.string(dict["device_id"])
+                ?? AccountClient.string(dict["deviceId"])
+            guard let id, !id.isEmpty else { return nil }
+            let name = AccountClient.string(dict["name"])
+                ?? AccountClient.string(dict["device_name"])
+                ?? AccountClient.string(dict["hostname"])
+                ?? ""
+            let online = AccountClient.bool(dict["online"])
+                ?? (AccountClient.string(dict["status"])?.lowercased() == "online")
+            let services = (AccountClient.array(dict["services"]) ?? []).compactMap { entry -> DeviceService? in
+                guard let s = AccountClient.dictionary(entry) else { return nil }
+                return DeviceService(
+                    name: AccountClient.string(s["name"])
+                        ?? AccountClient.string(s["service_name"]),
+                    proto: AccountClient.string(s["proto"])
+                        ?? AccountClient.string(s["protocol"]),
+                    remotePort: AccountClient.port(s["remote_port"])
+                        ?? AccountClient.port(s["remotePort"]),
+                    serviceId: AccountClient.string(s["service_id"])
+                        ?? AccountClient.string(s["id"]),
+                    gatewayReady: AccountClient.bool(s["gateway_ready"]))
+            }
+            return RemoteDevice(id: id, name: name, online: online, services: services)
+        }
+    }
+
+    mutating func tunnels() async throws -> [AccountTunnel] {
+        // Tunnels are an account-level flat list; a panel that has not been
+        // updated yet answers 404, which is not an error the user can act on.
+        let (json, _) = try await send(path: "/api/v1/tunnels",
+                                       method: "GET",
+                                       body: nil,
+                                       authorized: true,
+                                       allowRefresh: true)
+        let list = AccountClient.array(json)
+            ?? AccountClient.array(AccountClient.dictionary(json)?["tunnels"])
+            ?? AccountClient.array(AccountClient.dictionary(json)?["data"])
+        guard let raw = list else { return [] }
+        return raw.compactMap { item -> AccountTunnel? in
+            guard let dict = AccountClient.dictionary(item) else { return nil }
+            let name = AccountClient.string(dict["name"]) ?? ""
+            guard !name.isEmpty else { return nil }
+            return AccountTunnel(
+                deviceId: AccountClient.string(dict["device_id"]),
+                name: name,
+                proto: AccountClient.string(dict["proto"]),
+                remotePort: AccountClient.port(dict["remote_port"]),
+                serviceId: AccountClient.string(dict["service_id"]),
+                online: AccountClient.bool(dict["online"]) ?? false)
+        }
+    }
+
+    // MARK: Connect
+
+    mutating func connect(deviceId: String, serviceKey: String?) async throws -> ConnectTicket {
+        var body: [String: Any] = ["device_id": deviceId]
+        if let serviceKey, !serviceKey.isEmpty {
+            body["service"] = serviceKey
+        }
+        let (json, _) = try await send(path: "/api/v1/connect",
+                                       method: "POST",
+                                       body: body,
+                                       authorized: true,
+                                       allowRefresh: true)
+        guard let payload = AccountClient.dictionary(json) else {
+            throw AccountError.decoding("连接响应不是对象")
+        }
+        let container = AccountClient.dictionary(payload["tunnel"])
+            ?? AccountClient.dictionary(payload["data"])
+            ?? payload
+        return ConnectTicket(
+            host: AccountClient.string(container["host"])
+                ?? AccountClient.string(container["hostname"])
+                ?? AccountClient.string(container["ip"])
+                ?? AccountClient.string(payload["host"]),
+            remotePort: AccountClient.port(container["remote_port"])
+                ?? AccountClient.port(container["remotePort"])
+                ?? AccountClient.port(container["local_port"])
+                ?? AccountClient.port(payload["remote_port"]),
+            code: AccountClient.string(container["code"])
+                ?? AccountClient.string(container["access_code"])
+                ?? AccountClient.string(payload["code"]),
+            serviceName: AccountClient.string(container["serviceName"])
+                ?? AccountClient.string(container["service_name"])
+                ?? AccountClient.string(container["name"]),
+            gatewayHost: AccountClient.string(container["gateway_host"])
+                ?? AccountClient.string(payload["gateway_host"]),
+            gatewayPort: AccountClient.port(container["gateway_port"])
+                ?? AccountClient.port(payload["port"]))
+    }
+
+    // MARK: Transport
+
+    private mutating func send(
+        path: String,
+        method: String,
+        body: [String: Any]?,
+        authorized: Bool,
+        allowRefresh: Bool
+    ) async throws -> (Any, Int) {
+        let data = try await rawSend(path: path,
+                                     method: method,
+                                     body: body,
+                                     authorized: authorized,
+                                     allowRefresh: allowRefresh)
+        guard !data.isEmpty else { return ([:], 200) }
+        guard let json = try? JSONSerialization.jsonObject(with: data) else {
+            // A successful call with a non-JSON body (a proxy login page, an
+            // empty 204) is not a transport failure; callers that need a shape
+            // will complain themselves.
+            return ([:], 200)
+        }
+        return (json, 200)
+    }
+
+    private mutating func rawSend(
+        path: String,
+        method: String,
+        body: [String: Any]?,
+        authorized: Bool,
+        allowRefresh: Bool
+    ) async throws -> Data {
+        var request = URLRequest(url: url(for: path))
+        request.httpMethod = method
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let body {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        }
+        if authorized, let token = accessToken, !token.isEmpty {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await Self.session.data(for: request)
+        } catch {
+            throw AccountError.network(error.localizedDescription)
+        }
+        guard let http = response as? HTTPURLResponse else {
+            throw AccountError.network("没有收到 HTTP 响应")
+        }
+
+        if http.statusCode == 401 {
+            if allowRefresh, authorized, refreshToken != nil {
+                try await refresh()
+                return try await rawSend(path: path,
+                                         method: method,
+                                         body: body,
+                                         authorized: authorized,
+                                         allowRefresh: false)
+            }
+            throw AccountError.unauthorized
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw AccountError.http(status: http.statusCode,
+                                    message: Self.serverMessage(from: data))
+        }
+        return data
+    }
+
+    private static func serverMessage(from data: Data) -> String {
+        guard let json = try? JSONSerialization.jsonObject(with: data),
+              let dict = dictionary(json) else {
+            return String(data: data, encoding: .utf8) ?? ""
+        }
+        return string(dict["error"])
+            ?? string(dict["message"])
+            ?? string(dict["detail"])
+            ?? ""
+    }
+
+    // MARK: Typed JSON access
+    //
+    // The panel's responses are hand-rolled on the server side, so `true` may
+    // arrive as 1, an id may arrive as a number or a string. These helpers
+    // coerce instead of asserting, which keeps one odd field from emptying a
+    // whole list.
+
+    static func dictionary(_ any: Any?) -> [String: Any]? {
+        any as? [String: Any]
+    }
+
+    static func array(_ any: Any?) -> [Any]? {
+        any as? [Any]
+    }
+
+    static func string(_ any: Any?) -> String? {
+        if let text = any as? String {
+            return text.isEmpty ? nil : text
+        }
+        if let number = any as? NSNumber {
+            return number.stringValue
+        }
+        return nil
+    }
+
+    static func port(_ any: Any?) -> UInt16? {
+        let value: Int?
+        if let number = any as? NSNumber {
+            value = number.intValue
+        } else if let text = any as? String {
+            value = Int(text)
+        } else {
+            value = nil
+        }
+        guard let value, value > 0, value <= 65535 else { return nil }
+        return UInt16(value)
+    }
+
+    static func bool(_ any: Any?) -> Bool? {
+        if let flag = any as? Bool { return flag }
+        if let number = any as? NSNumber { return number.boolValue }
+        if let text = any as? String {
+            switch text.lowercased() {
+            case "true", "1", "yes", "online": return true
+            case "false", "0", "no", "offline": return false
+            default: return nil
+            }
+        }
+        return nil
+    }
+}

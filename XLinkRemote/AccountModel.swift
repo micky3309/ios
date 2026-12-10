@@ -1,0 +1,257 @@
+﻿import Foundation
+
+/// A concrete connection the shell has resolved and wants ContentView to start:
+/// host, port and the 6-digit code QDSK accepts. Produced either by the
+/// address form (user typed it) or by the account path (panel handed it over).
+struct DirectConnectRequest: Equatable {
+    let host: String
+    let port: UInt16
+    let code: String
+    /// Where the values came from, for the log line and the connected banner.
+    let origin: String
+}
+
+/// Account state for the pre-connect shell: who is signed in, what devices the
+/// panel knows about, and turning a tap or a typed code into a connect request.
+///
+/// Deliberately separate from ContentView: ContentView owns one live session,
+/// while this model may be signed in with devices listed and never connect at
+/// all. Keeping the two apart is also what lets the pages be previewed without
+/// a network.
+@MainActor
+final class AccountModel: ObservableObject {
+
+    enum Phase: Equatable {
+        case signedOut
+        case signingIn
+        case signedIn
+    }
+
+    @Published private(set) var phase: Phase = .signedOut
+    @Published private(set) var user: AccountUser?
+    @Published private(set) var serverText: String = ""
+    @Published private(set) var devices: [RemoteDevice] = []
+    @Published private(set) var tunnels: [AccountTunnel] = []
+    @Published private(set) var isLoadingDirectory = false
+    @Published private(set) var directoryError: String?
+    @Published private(set) var lastLoaded: Date?
+
+    private var client: AccountClient?
+
+    private enum DefaultsKey {
+        static let server = "xlink.account.server"
+        static let userName = "xlink.account.username"
+        static let displayName = "xlink.account.displayname"
+        static let userRole = "xlink.account.role"
+        static let userID = "xlink.account.userid"
+    }
+
+    private enum SecretAccount {
+        static let access = "access"
+        static let refresh = "refresh"
+    }
+
+    init() {
+        restore()
+    }
+
+    var isSignedIn: Bool { phase == .signedIn }
+    var isSigningIn: Bool { phase == .signingIn }
+
+    /// Devices the user can actually act on: online, with at least one service.
+    var connectableDevices: [RemoteDevice] {
+        devices.filter { $0.online && !$0.services.isEmpty }
+    }
+
+    var onlineCount: Int { devices.filter(\.online).count }
+
+    // MARK: Restore
+
+    private func restore() {
+        let defaults = UserDefaults.standard
+        serverText = defaults.string(forKey: DefaultsKey.server) ?? ""
+        guard let server = AccountClient.parseServer(serverText),
+              let access = AccountKeychain.get(account: SecretAccount.access) else {
+            phase = .signedOut
+            return
+        }
+        let refresh = AccountKeychain.get(account: SecretAccount.refresh)
+        client = AccountClient(server: server, accessToken: access, refreshToken: refresh)
+        user = AccountUser(
+            id: defaults.string(forKey: DefaultsKey.userID),
+            name: defaults.string(forKey: DefaultsKey.displayName)
+                ?? defaults.string(forKey: DefaultsKey.userName),
+            role: defaults.string(forKey: DefaultsKey.userRole))
+        phase = .signedIn
+        Task { await refreshDirectory() }
+    }
+
+    // MARK: Sign in / out
+
+    func signIn(server rawServer: String, userName: String, password: String) async throws {
+        let trimmedServer = rawServer.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedServer.isEmpty else { throw AccountError.needServer }
+        guard let server = AccountClient.parseServer(trimmedServer) else {
+            throw AccountError.badServer
+        }
+        let name = userName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else {
+            throw AccountError.message("请填写用户名")
+        }
+
+        phase = .signingIn
+        do {
+            var fresh = AccountClient(server: server)
+            let signedIn = try await fresh.login(username: name, password: password)
+            client = fresh
+            user = signedIn
+            serverText = trimmedServer
+            persist(server: trimmedServer, userName: name, user: signedIn, client: fresh)
+            phase = .signedIn
+        } catch {
+            phase = .signedOut
+            throw error
+        }
+        await refreshDirectory()
+    }
+
+    func signOut() async {
+        if let client {
+            try? await client.logout()
+        }
+        AccountKeychain.set(nil, account: SecretAccount.access)
+        AccountKeychain.set(nil, account: SecretAccount.refresh)
+        let defaults = UserDefaults.standard
+        [DefaultsKey.userName, DefaultsKey.displayName, DefaultsKey.userRole,
+         DefaultsKey.userID].forEach { defaults.removeObject(forKey: $0) }
+        // The panel address survives on purpose: signing out is not "forget my
+        // server", and retyping a URL on a phone keyboard is the worst part of
+        // returning to an app.
+        client = nil
+        user = nil
+        devices = []
+        tunnels = []
+        directoryError = nil
+        lastLoaded = nil
+        phase = .signedOut
+    }
+
+    private func persist(server: String,
+                         userName: String,
+                         user: AccountUser?,
+                         client: AccountClient) {
+        let defaults = UserDefaults.standard
+        defaults.set(server, forKey: DefaultsKey.server)
+        defaults.set(userName, forKey: DefaultsKey.userName)
+        if let user {
+            if let name = user.name { defaults.set(name, forKey: DefaultsKey.displayName) }
+            if let role = user.role { defaults.set(role, forKey: DefaultsKey.userRole) }
+            if let id = user.id { defaults.set(id, forKey: DefaultsKey.userID) }
+        }
+        AccountKeychain.set(client.currentAccessToken, account: SecretAccount.access)
+        AccountKeychain.set(client.currentRefreshToken, account: SecretAccount.refresh)
+    }
+
+    /// Persist tokens after a request that may have refreshed them.
+    private func persistTokens() {
+        guard let client else { return }
+        AccountKeychain.set(client.currentAccessToken, account: SecretAccount.access)
+        AccountKeychain.set(client.currentRefreshToken, account: SecretAccount.refresh)
+    }
+
+    // MARK: Directory
+
+    func refreshDirectory() async {
+        guard var client else { return }
+        isLoadingDirectory = true
+        directoryError = nil
+        defer { isLoadingDirectory = false }
+        do {
+            let list = try await client.devices()
+            let channels = (try? await client.tunnels()) ?? []
+            self.client = client
+            persistTokens()
+            devices = list.sorted { lhs, rhs in
+                if lhs.online != rhs.online { return lhs.online }
+                return lhs.displayName.localizedStandardCompare(rhs.displayName) == .orderedAscending
+            }
+            tunnels = channels
+            lastLoaded = Date()
+        } catch AccountError.unauthorized {
+            // A refresh token that the panel has already rotated away: drop the
+            // session rather than showing an empty list forever.
+            await signOut()
+            directoryError = AccountError.unauthorized.errorDescription
+        } catch {
+            self.client = client
+            persistTokens()
+            directoryError = (error as? LocalizedError)?.errorDescription
+                ?? error.localizedDescription
+        }
+    }
+
+    // MARK: Resolving a connection
+
+    /// Ticket for one device/service, then the parts iOS can use.
+    private func resolve(device: RemoteDevice,
+                         service: DeviceService,
+                         typedCode: String) async throws -> DirectConnectRequest {
+        guard isSignedIn, var client else { throw AccountError.needLogin }
+        let ticket = try await client.connect(deviceId: device.id, serviceKey: service.key)
+        self.client = client
+        persistTokens()
+        guard let host = ticket.host, let port = ticket.remotePort else {
+            throw AccountError.noDirectRoute(service: service.label,
+                                             gateway: ticket.gatewayHost)
+        }
+        return DirectConnectRequest(
+            host: host,
+            port: port,
+            code: try resolveCode(typed: typedCode, from: ticket),
+            origin: "\(device.displayName) · \(service.label)")
+    }
+
+    /// Typed digits win over the panel's code (matching the Android client): a
+    /// user who has the screen in front of them is the better source of truth
+    /// than a cached ticket.
+    private func resolveCode(typed: String, from ticket: ConnectTicket) throws -> String {
+        let digits = typed.filter(\.isNumber)
+        if !digits.isEmpty {
+            guard digits.count == 6 else { throw AccountError.noCode }
+            return digits
+        }
+        if let code = ticket.code?.filter(\.isNumber), code.count == 6 {
+            return code
+        }
+        throw AccountError.noCode
+    }
+
+    /// Tap on a device row.
+    func connect(device: RemoteDevice, service: DeviceService) async throws -> DirectConnectRequest {
+        try await resolve(device: device, service: service, typedCode: "")
+    }
+
+    /// 「授权码」 mode: the user typed the 6 digits shown on the desk. The code is
+    /// carried to a device through the account, so this needs a signed-in
+    /// session; the code itself is sent as the connection code, not the panel
+    /// code, unless the panel had one and the field was left empty.
+    func connect(typedCode: String) async throws -> DirectConnectRequest {
+        guard isSignedIn else { throw AccountError.needLogin }
+        let digits = typedCode.filter(\.isNumber)
+        guard digits.count == 6 else { throw AccountError.noCode }
+        if connectableDevices.isEmpty {
+            await refreshDirectory()
+        }
+        let sorted = connectableDevices.sorted { lhs, rhs in
+            let l = lhs.desktopService?.isDesktop == true ? 0 : 1
+            let r = rhs.desktopService?.isDesktop == true ? 0 : 1
+            if l != r { return l < r }
+            return lhs.displayName.localizedStandardCompare(rhs.displayName) == .orderedAscending
+        }
+        guard let device = sorted.first else {
+            throw AccountError.noDevice
+        }
+        guard let service = device.desktopService else { throw AccountError.noService }
+        return try await resolve(device: device, service: service, typedCode: digits)
+    }
+}

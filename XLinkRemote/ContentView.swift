@@ -1,4 +1,4 @@
-//
+﻿//
 //  ContentView.swift
 //  XLinkRemote
 //
@@ -90,13 +90,14 @@ struct ContentView: View {
             if isShowingRemote {
                 remoteScreen
             } else {
-                ConnectView(
+                ShellView(
                     settings: $settings,
                     state: connectionState,
                     qdskState: qdskState,
                     logLines: logLines,
                     onConnect: startConnection,
-                    onCancel: stopConnection)
+                    onCancel: stopConnection,
+                    onRequestConnect: connectDirect)
             }
         }
         .onAppear {
@@ -333,6 +334,24 @@ struct ContentView: View {
         }
 
         return connection
+    }
+
+    /// Hands a resolved endpoint (device card / 6-digit code path) to the
+    /// ordinary connect path.
+    ///
+    /// The panel hands back a code and, when the host publishes a port, a
+    /// direct `host:port`. iOS has no tunnel client, so only that direct route
+    /// is usable here; when it is missing the AccountModel already failed with
+    /// an actionable message instead of calling this.
+    private func connectDirect(_ request: DirectConnectRequest) {
+        settings.host = request.host
+        settings.port = request.port
+        settings.remoteProtocol = .qdsk
+        activeProtocol = .qdsk
+        if !request.code.isEmpty {
+            settings.password = request.code
+        }
+        startConnection()
     }
 
     private func startConnection() {

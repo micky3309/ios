@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="UTF-8"?>
+﻿<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
@@ -59,9 +59,28 @@
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
 
-	<key>UIStatusBarStyle</key>
-	<string>UIStatusBarStyleLightContent</string>
-	<key>UIViewControllerBasedStatusBarAppearance</key>
-	<false/>
+	<!--
+	  Status bar appearance is intentionally NOT pinned here. It used to be
+	  hard-coded to UIStatusBarStyleLightContent with
+	  UIViewControllerBasedStatusBarAppearance=false, which is only correct
+	  while the UI is dark: in a light system appearance the white status-bar
+	  glyphs land on the light background and disappear. Leaving both keys out
+	  lets iOS derive the style from the user interface style, so the three
+	  pages stay legible in both modes.
+	-->
+
+	<!--
+	  Self-hosted panels are frequently plain http:// (the Android client also
+	  accepts http:// and defaults it to port 8080). iOS blocks cleartext HTTP
+	  by default, so an explicit exception is required or those setups fail with
+	  an opaque "cannot connect to server". This app is distributed by sideload
+	  only; it is not submitted to the App Store, where arbitrary loads would be
+	  rejected.
+	-->
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+	</dict>
 </dict>
 </plist>
