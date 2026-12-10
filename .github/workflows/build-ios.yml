@@ -38,7 +38,12 @@ jobs:
     # not need arm64 hardware: ARCHS=arm64 below is a cross-compile target, so
     # an x86_64 host produces the identical arm64 binary. macos-15-intel ships
     # Xcode 16.x, comfortably above the Xcode 15 floor.
-    runs-on: macos-15-intel
+    # Plan B (2026-12-11): the Intel pool stopped handing out machines as well --
+    # runs 48578570337, 48580783413, 48588383818 and 48592348767 all ended
+    # cancelled with runner_id=0 and steps=0 after 15 minutes -- so the build is
+    # moved to the arm64 standard pool. The host architecture does not change the
+    # artifact: the build is ARCHS=arm64 ONLY_ACTIVE_ARCH=NO and unsigned.
+    runs-on: macos-26
 
     # Writing the failure log to the ci-logs branch needs more than the default
     # read-only token.
