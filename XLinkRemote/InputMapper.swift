@@ -151,6 +151,58 @@ struct InputMapper {
         return 0
     }
 
+    /// Keysym for a character typed on the software keyboard, plus whether Shift
+    /// has to be held to produce that character.
+    ///
+    /// The software keyboard hands back *text*, never a key: typing "A" or "!"
+    /// produces the shifted character with no trace of a Shift key press.
+    /// Windows has no separate code for the two cases -- `VK_A` is 0x41 and a
+    /// lower-case "a" is that same code with Shift released -- so the modifier
+    /// has to be recreated from the character, or every capital letter and every
+    /// shifted symbol arrives as the unshifted key ("A" -> "a", "!" -> "1").
+    static func keystroke(forCharacter scalar: Unicode.Scalar)
+        -> (keysym: UInt32, shift: Bool)? {
+
+        /// Shifted ASCII on a US layout: the character names the key that has to
+        /// be pressed with Shift.
+        func shifted(_ base: Unicode.Scalar) -> (keysym: UInt32, shift: Bool) {
+            return (keysym(forCharacter: base), true)
+        }
+
+        switch scalar {
+        case "!": return shifted("1")
+        case "@": return shifted("2")
+        case "#": return shifted("3")
+        case "$": return shifted("4")
+        case "%": return shifted("5")
+        case "^": return shifted("6")
+        case "&": return shifted("7")
+        case "*": return shifted("8")
+        case "(": return shifted("9")
+        case ")": return shifted("0")
+        case "_": return shifted("-")
+        case "+": return shifted("=")
+        case "{": return shifted("[")
+        case "}": return shifted("]")
+        case "|": return shifted("\\")
+        case ":": return shifted(";")
+        case "\"": return shifted("'")
+        case "<": return shifted(",")
+        case ">": return shifted(".")
+        case "?": return shifted("/")
+        case "~": return shifted("`")
+        default: break
+        }
+
+        // Upper-case ASCII letters are the same virtual key with Shift held.
+        if scalar.value >= 0x41 && scalar.value <= 0x5A {
+            return (keysym(forCharacter: scalar), true)
+        }
+
+        let symbol = keysym(forCharacter: scalar)
+        return symbol == 0 ? nil : (symbol, false)
+    }
+
     /// Map a hardware key press to an X11 keysym.
     ///
     /// `characters` is what the key produced given the current modifier state;

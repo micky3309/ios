@@ -181,6 +181,7 @@ struct ContentView: View {
             image: frameImage,
             framebufferSize: framebufferSize,
             twoFingerTapIsRightClick: settings.twoFingerTapIsRightClick,
+            touchpadMode: settings.touchpadMode,
             displayScaling: settings.displayScaling,
             isSoftwareKeyboardVisible: isKeyboardVisible,
             onSoftwareKeyboardVisibilityChanged: { visible in
@@ -554,6 +555,9 @@ private struct FramebufferRepresentable: UIViewRepresentable {
     var image: CGImage?
     var framebufferSize: CGSize
     var twoFingerTapIsRightClick: Bool
+    /// 触控板模式: a finger moves a cursor instead of clicking where it lands.
+    /// Read by the view on every gesture, so a change lands on the next touch.
+    var touchpadMode: Bool
     /// "适应" or "填充"; both preserve the aspect ratio.
     var displayScaling: DisplayScaling
     /// Whether the system keyboard is up. The wrapper reflects SwiftUI's value
@@ -649,6 +653,7 @@ private struct FramebufferRepresentable: UIViewRepresentable {
         installInputClosures(on: uiView)
 
         uiView.twoFingerTapIsRightClick = twoFingerTapIsRightClick
+        uiView.touchpadMode = touchpadMode
         uiView.displayScaling = displayScaling
         // Idempotent, so calling it on every body pass is safe and is what makes
         // the menu's keyboard entry work at all.

@@ -825,7 +825,14 @@ final class QDSKConnection: QDSKChannel {
         let pixelHeight = Int((height * scale).rounded())
         guard pixelWidth > 0, pixelHeight > 0 else { return }
         let clampedWidth = UInt16(min(max(pixelWidth, 160), 3200))
-        let clampedHeight = UInt16(min(max(pixelHeight, 120), 1600))
+        // 2048, not 1600: an iPad 10 in landscape is 1180x820 pt, which is
+        // 2360x1640 px at 2x. Clamping the height at 1600 asked the host for a
+        // 2360x1600 stream for a 2360x1640 screen, and `.fit` then letterboxed
+        // the 40 px it was short by -- 10 pt of black at the top and bottom. The
+        // host's own `kVpMaxH` is still 1600 (`qdesk/common.h:302`), so that
+        // side has to move too; until it does, the request is simply clamped
+        // back down on arrival and nothing is worse than before.
+        let clampedHeight = UInt16(min(max(pixelHeight, 120), 2048))
         // The per-axis caps alone do not keep the request legal: 3200x1600 is
         // 5.12 MP, over the host's 4 MP area cap. Shrinking both axes by the same
         // factor preserves the aspect ratio the UI just laid out.
@@ -943,8 +950,17 @@ final class QDSKConnection: QDSKChannel {
                         y: min(max(y, 0), streamHeight - 1))
     }
 
-    func sendPointerButton(_ button: UInt8, down: Bool) {
+    /// Sends one button transition at `x`/`y`.
+    ///
+    /// The coordinates are not decoration: the host injects a button event by
+    /// putting the cursor at the frame's x/y first and pressing there
+    /// (`session.cpp`, a `MOUSEEVENTF_MOVE` followed by the DOWN/UP flag). A
+    /// frame left at the default 0/0 therefore pressed the top-left corner of the
+    /// viewport no matter where the finger was -- which is what made a single tap
+    /// look like nothing happened.
+    func sendPointerButton(_ button: UInt8, down: Bool, x: Int, y: Int) {
         _ = write(QDSK.inputFrame(kind: .button,
+                                  x: Int32(x), y: Int32(y),
                                   a: UInt32(button),
                                   b: down ? 1 : 0))
     }
@@ -954,7 +970,7 @@ final class QDSKConnection: QDSKChannel {
     /// The horizontal flag is bit 0 of `b` (`kInputWheelHorizontal == 0x0001` on
     /// the host). It used to be written as 0x0002 here, which the host reads as
     /// "no flags" — so a horizontal swipe scrolled vertically instead.
-    func sendWheel(delta: Int32, horizontal: Bool = false) {
+    func sendWheel(delta: Int32, x: Int, y: Int, horizontal: Bool = false) {
         // `delta` is a Windows wheel delta: +120 is one notch forward (content
         // moves up), -120 one notch back. The host forwards it unchanged into
         // `MOUSEEVENTF_WHEEL`'s `mouseData`, so no sign fix-up is needed here.
@@ -968,6 +984,7 @@ final class QDSKConnection: QDSKChannel {
         // flag is correct on the wire and simply ignored on the far end; it is
         // kept so that enabling relative pointer later needs no client change.
         _ = write(QDSK.inputFrame(kind: .wheel,
+                                  x: Int32(x), y: Int32(y),
                                   a: UInt32(bitPattern: delta),
                                   b: horizontal ? 0x0001 : 0))
     }
@@ -1036,7 +1053,7 @@ final class QDSKConnection: QDSKChannel {
             let bit = UInt8(1) << UInt8(bitIndex)
             guard changed & bit != 0 else { continue }
             let down = buttonMask & bit != 0
-            sendPointerButton(buttonForBit[bitIndex], down: down)
+            sendPointerButton(buttonForBit[bitIndex], down: down, x: x, y: y)
         }
 
         // Bits 3 and 4 are not buttons at all: VNC encodes a scroll notch as a
@@ -1052,7 +1069,7 @@ final class QDSKConnection: QDSKChannel {
         for (bit, delta) in [(UInt8(1) << 3, Int32(120)),
                              (UInt8(1) << 4, Int32(-120))] {
             guard changed & bit != 0, buttonMask & bit != 0 else { continue }
-            sendWheel(delta: delta)
+            sendWheel(delta: delta, x: x, y: y)
         }
 
         lastButtonMask = buttonMask

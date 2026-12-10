@@ -15,18 +15,26 @@
 //  chrome; this class owns pixels and gestures only.
 //
 //  ============================ TOUCH MODEL =================================
-//    * One finger drag    -> left button, press on begin, move on change,
-//                            release on end.
+//  Two modes, one wire path. Every gesture below ends in `sendPointer(button:at:)`,
+//  so the button mask can never drift out of sync with the gestures in flight,
+//  and a fix to sending never has to be made twice.
+//
+//  绝对触摸 (`touchpadMode == false`, the default):
+//    * One finger tap     -> left button down + up at the touched pixel.
+//    * One finger drag    -> left button down, absolute positions, up on lift.
 //    * Two finger tap     -> right button click at that point (configurable).
+//    * Three finger tap   -> middle button click at that point.
 //    * Two finger drag    -> scroll wheel. Not a true scroll: RFB has no scroll
 //                            event, so wheel clicks are synthesised from the
 //                            vertical travel.
-//    * Long press         -> right button down, held, until the finger lifts.
-//                            (Disabled while the two-finger tap is already doing
-//                            right click, to avoid two ways to do one thing.)
 //
-//  Every path funnels through `sendPointer(button:)`, so the button mask can
-//  never get out of sync with the set of touch sequences in flight.
+//  触控板 (`touchpadMode == true`), the same switch the Android client has:
+//    * One finger swipe   -> the cursor moves; nothing is pressed.
+//    * One finger tap     -> left button down + up at the cursor.
+//    * Two finger tap     -> right button click at the cursor.
+//    * Three finger tap   -> middle button click at the cursor.
+//    * Two finger drag    -> scroll wheel at the cursor.
+//    * Long press + drag  -> left button held while the cursor moves.
 //
 
 import UIKit
@@ -89,7 +97,7 @@ final class FramebufferView: UIView {
     /// should never do unasked. The field is first responder only while the
     /// keyboard is up; the framebuffer keeps the hardware-keyboard path the
     /// rest of the time.
-    private let keyboardProxy = UITextField()
+    private let keyboardProxy = KeyRelayTextField()
 
     // MARK: Input state
 
@@ -97,6 +105,47 @@ final class FramebufferView: UIView {
     private var mapper = InputMapper()
     /// True when the settings ask for a two-finger tap to mean right click.
     var twoFingerTapIsRightClick = true
+
+    /// True when a finger moves a cursor instead of clicking where it lands.
+    ///
+    /// The same switch as the Android client's 触控板模式 (`hud_touchpad`), off
+    /// by default. Read on every gesture, so assigning it takes effect at once:
+    /// no reconnect, no re-layout.
+    var touchpadMode: Bool = false {
+        didSet {
+            guard touchpadMode != oldValue else { return }
+            // Switching mid-gesture would otherwise leave a button held on the
+            // host: the gesture that pressed it will never report its end.
+            releaseAllButtons()
+            longPress.isEnabled = touchpadMode
+            if touchpadMode {
+                ensureCursorPoint()
+                // Put the host cursor on the overlay, so the arrow the user is
+                // about to move is the one that actually clicks.
+                if let point = cursorPoint {
+                    sendPointer(button: 0, at: point)
+                }
+            }
+            updateCursorLayer()
+        }
+    }
+
+    /// Cursor position in framebuffer pixels; only meaningful in trackpad mode.
+    private var cursorPoint: (x: Int, y: Int)?
+    /// Unconsumed sub-pixel travel, in framebuffer pixels, so a slow swipe over a
+    /// picture that is drawn smaller than 1:1 still moves the cursor.
+    private var cursorRemainder = CGPoint.zero
+    /// The arrow drawn over the picture in trackpad mode. Drawn locally rather
+    /// than taken from the host's cursor image: it has to track the finger with
+    /// no round trip, or the cursor visibly lags the hand.
+    private let cursorLayer = CAShapeLayer()
+    /// When the press-and-drag gesture last ended. A tap arriving immediately
+    /// afterwards is the same finger lift and must not click a second time.
+    private var longPressEndedAt: Date?
+    /// Press-and-drag for trackpad mode. Disabled in direct mode, where a
+    /// one-finger drag already holds the button.
+    private lazy var longPress = UILongPressGestureRecognizer(
+        target: self, action: #selector(handleLongPress(_:)))
 
     /// How the remote image is fitted into the view. Both modes use a single
     /// scale factor for x and y; see `DisplayScaling`.
@@ -170,6 +219,30 @@ final class FramebufferView: UIView {
         placeholderLayer.isWrapped = true
         layer.addSublayer(placeholderLayer)
 
+        // Trackpad-mode cursor. The arrow's tip sits at a known offset inside the
+        // layer, so positioning the layer positions the point clicks land on.
+        let tip = CGPoint(x: 2, y: 2)
+        let arrow = UIBezierPath()
+        arrow.move(to: tip)
+        arrow.addLine(to: CGPoint(x: tip.x, y: tip.y + 16))
+        arrow.addLine(to: CGPoint(x: tip.x + 4.5, y: tip.y + 12.5))
+        arrow.addLine(to: CGPoint(x: tip.x + 8, y: tip.y + 19))
+        arrow.addLine(to: CGPoint(x: tip.x + 10.5, y: tip.y + 18))
+        arrow.addLine(to: CGPoint(x: tip.x + 7.5, y: tip.y + 11.5))
+        arrow.addLine(to: CGPoint(x: tip.x + 12, y: tip.y + 11.5))
+        arrow.close()
+        cursorLayer.path = arrow.cgPath
+        cursorLayer.fillColor = UIColor.white.cgColor
+        cursorLayer.strokeColor = UIColor.black.withAlphaComponent(0.9).cgColor
+        cursorLayer.lineWidth = 1
+        cursorLayer.lineJoin = .round
+        cursorLayer.bounds = CGRect(x: 0, y: 0, width: 24, height: 24)
+        // Anchor the layer at its own top-left corner: `position` then means
+        // "where the arrow's tip is", which is what the cursor maths wants.
+        cursorLayer.anchorPoint = .zero
+        cursorLayer.isHidden = true
+        layer.addSublayer(cursorLayer)
+
         isMultipleTouchEnabled = true
         setupGestures()
 
@@ -186,6 +259,12 @@ final class FramebufferView: UIView {
         keyboardProxy.smartInsertDeleteType = .no
         keyboardProxy.returnKeyType = .default
         keyboardProxy.isAccessibilityElement = false
+        // Delete is the one key UIKit does not route through the delegate: it
+        // calls `deleteBackward()` on the responder instead. See
+        // `KeyRelayTextField`.
+        keyboardProxy.onDeleteBackward = { [weak self] in
+            self?.send(keysym: InputMapper.Keysym.backSpace)
+        }
         addSubview(keyboardProxy)
         observeKeyboardFrame()
     }
@@ -316,6 +395,10 @@ final class FramebufferView: UIView {
         // holds, so the mapper follows the bitmap rather than the announced size.
         mapper.framebufferWidth = Int(contentSize.width)
         mapper.framebufferHeight = Int(contentSize.height)
+
+        // The cursor overlay is positioned from `imageRect`, so it has to be
+        // replaced whenever that changes (rotation, fit/fill, keyboard).
+        updateCursorLayer()
     }
 
     // MARK: Coordinate mapping
@@ -338,6 +421,74 @@ final class FramebufferView: UIView {
 
     private func sendPointer(button: UInt8, at point: (x: Int, y: Int)) {
         onPointer?(button, point.x, point.y)
+    }
+
+    /// One click: press and release at the same pixel, as two separate messages.
+    /// Some servers ignore a press and release that arrive in the same packet.
+    private func click(button: UInt8, at point: (x: Int, y: Int)) {
+        sendPointer(button: button, at: point)
+        sendPointer(button: 0, at: point)
+    }
+
+    // MARK: Trackpad cursor
+
+    /// Where a framebuffer pixel is drawn, in view coordinates.
+    private func viewPoint(forFramebuffer point: (x: Int, y: Int)) -> CGPoint? {
+        guard imageRect.width > 0, imageRect.height > 0,
+              mapper.framebufferWidth > 0, mapper.framebufferHeight > 0 else { return nil }
+        let scaleX = imageRect.width / CGFloat(mapper.framebufferWidth)
+        let scaleY = imageRect.height / CGFloat(mapper.framebufferHeight)
+        return CGPoint(x: imageRect.minX + CGFloat(point.x) * scaleX,
+                       y: imageRect.minY + CGFloat(point.y) * scaleY)
+    }
+
+    private func updateCursorLayer() {
+        guard touchpadMode,
+              let point = cursorPoint,
+              let location = viewPoint(forFramebuffer: point) else {
+            cursorLayer.isHidden = true
+            return
+        }
+        cursorLayer.isHidden = false
+        // The arrow's tip is drawn 2pt in from the layer's corner.
+        cursorLayer.position = CGPoint(x: location.x - 2, y: location.y - 2)
+    }
+
+    /// Trackpad mode has to start somewhere: the last place the pointer was, or
+    /// the middle of the picture on a fresh view.
+    private func ensureCursorPoint() {
+        guard cursorPoint == nil, mapper.isReady else { return }
+        if pointerState.lastX != 0 || pointerState.lastY != 0 {
+            cursorPoint = clampedLastPoint()
+        } else {
+            cursorPoint = (x: mapper.framebufferWidth / 2,
+                           y: mapper.framebufferHeight / 2)
+        }
+    }
+
+    /// Moves the cursor by a finger travel measured in view points, and returns
+    /// the new framebuffer pixel. Both the swipe and the press-and-drag call
+    /// this, so the two can never drift apart in speed.
+    private func moveCursor(byViewDelta delta: CGPoint) -> (x: Int, y: Int)? {
+        ensureCursorPoint()
+        guard let current = cursorPoint,
+              imageRect.width > 0, imageRect.height > 0,
+              mapper.framebufferWidth > 0, mapper.framebufferHeight > 0 else { return nil }
+        // View points -> framebuffer pixels, keeping the fraction that a whole
+        // pixel cannot represent so slow swipes still add up to movement.
+        let exactX = delta.x * CGFloat(mapper.framebufferWidth) / imageRect.width
+                   + cursorRemainder.x
+        let exactY = delta.y * CGFloat(mapper.framebufferHeight) / imageRect.height
+                   + cursorRemainder.y
+        let stepX = Int(exactX.rounded(.towardZero))
+        let stepY = Int(exactY.rounded(.towardZero))
+        cursorRemainder = CGPoint(x: exactX - CGFloat(stepX), y: exactY - CGFloat(stepY))
+
+        let x = min(max(current.x + stepX, 0), mapper.framebufferWidth - 1)
+        let y = min(max(current.y + stepY, 0), mapper.framebufferHeight - 1)
+        cursorPoint = (x: x, y: y)
+        updateCursorLayer()
+        return (x, y)
     }
 
     // MARK: Gestures
@@ -368,6 +519,22 @@ final class FramebufferView: UIView {
         twoFingerPan.maximumNumberOfTouches = 2
         addGestureRecognizer(twoFingerPan)
 
+        let threeFingerTap = UITapGestureRecognizer(
+            target: self, action: #selector(handleThreeFingerTap(_:)))
+        threeFingerTap.numberOfTouchesRequired = 3
+        addGestureRecognizer(threeFingerTap)
+
+        // Trackpad mode: hold still, then drag = press and drag. That is the only
+        // way to drag something when a swipe only moves the cursor. Disabled in
+        // direct mode, where a one-finger drag already holds the button.
+        longPress.minimumPressDuration = 0.35
+        longPress.allowableMovement = 8
+        longPress.numberOfTouchesRequired = 1
+        longPress.isEnabled = touchpadMode
+        longPress.delegate = self
+        addGestureRecognizer(longPress)
+        pan.delegate = self
+
         // Pan must win over tap once the finger travels; tap only fires when it
         // does not. UIKit resolves this itself, but making the dependency
         // explicit avoids "tap fired after a small drag" surprises.
@@ -375,16 +542,29 @@ final class FramebufferView: UIView {
     }
 
     @objc private func handleTap(_ recognizer: UITapGestureRecognizer) {
+        // A tap right after a press-and-drag is the same finger lift; the drag
+        // already emitted its own press and release.
+        if let ended = longPressEndedAt, Date().timeIntervalSince(ended) < 0.25 {
+            return
+        }
+        if touchpadMode {
+            // The finger's own location is irrelevant here: the click lands
+            // wherever the cursor was left.
+            ensureCursorPoint()
+            guard let point = cursorPoint else { return }
+            click(button: InputMapper.Button.left.rawValue, at: point)
+            return
+        }
         let location = recognizer.location(in: self)
         guard let point = framebufferPoint(for: location) else { return }
-        // A tap is press-then-release at the same pixel, sent as two events.
-        // Some servers ignore a press and release in the same packet, so they are
-        // separated by a full message each.
-        sendPointer(button: InputMapper.Button.left.rawValue, at: point)
-        sendPointer(button: 0, at: point)
+        click(button: InputMapper.Button.left.rawValue, at: point)
     }
 
     @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
+        if touchpadMode {
+            handleTrackpadPan(recognizer)
+            return
+        }
         let location = recognizer.location(in: self)
 
         switch recognizer.state {
@@ -421,10 +601,15 @@ final class FramebufferView: UIView {
     @objc private func handleTwoFingerTap(_ recognizer: UITapGestureRecognizer) {
         guard twoFingerTapIsRightClick else { return }
         guard recognizer.state == .ended else { return }
+        if touchpadMode {
+            ensureCursorPoint()
+            guard let point = cursorPoint else { return }
+            click(button: InputMapper.Button.right.rawValue, at: point)
+            return
+        }
         let location = recognizer.location(in: self)
         guard let point = framebufferPoint(for: location) else { return }
-        sendPointer(button: InputMapper.Button.right.rawValue, at: point)
-        sendPointer(button: 0, at: point)
+        click(button: InputMapper.Button.right.rawValue, at: point)
     }
 
     @objc private func handleTwoFingerPan(_ recognizer: UIPanGestureRecognizer) {
@@ -442,7 +627,16 @@ final class FramebufferView: UIView {
             recognizer.setTranslation(.zero, in: self)
 
             let location = recognizer.location(in: self)
-            guard let point = framebufferPoint(for: location) else { return }
+            // In trackpad mode the wheel turns under the cursor, not under the
+            // fingers: the fingers are on a virtual pad, not on the desktop.
+            let point: (x: Int, y: Int)?
+            if touchpadMode {
+                ensureCursorPoint()
+                point = cursorPoint
+            } else {
+                point = framebufferPoint(for: location)
+            }
+            guard let point = point else { return }
 
             while abs(scrollAccumulator) >= pointsPerWheelClick {
                 let goingDown = scrollAccumulator > 0
@@ -452,12 +646,72 @@ final class FramebufferView: UIView {
                 // with no drag in between.
                 let button = goingDown ? InputMapper.Button.wheelDown
                                        : InputMapper.Button.wheelUp
-                sendPointer(button: button.rawValue, at: point)
-                sendPointer(button: 0, at: point)
+                click(button: button.rawValue, at: point)
             }
 
         default:
             scrollAccumulator = 0
+        }
+    }
+
+    @objc private func handleThreeFingerTap(_ recognizer: UITapGestureRecognizer) {
+        guard recognizer.state == .ended else { return }
+        if touchpadMode {
+            ensureCursorPoint()
+            guard let point = cursorPoint else { return }
+            click(button: InputMapper.Button.middle.rawValue, at: point)
+            return
+        }
+        let location = recognizer.location(in: self)
+        guard let point = framebufferPoint(for: location) else { return }
+        click(button: InputMapper.Button.middle.rawValue, at: point)
+    }
+
+    /// Trackpad mode: a one-finger swipe moves the cursor and nothing else.
+    /// Pressing is the long-press gesture's job, so a swipe never clicks.
+    private func handleTrackpadPan(_ recognizer: UIPanGestureRecognizer) {
+        switch recognizer.state {
+        case .began:
+            // Start from zero so the first .changed carries only the travel
+            // since the finger went down.
+            recognizer.setTranslation(.zero, in: self)
+
+        case .changed:
+            let translation = recognizer.translation(in: self)
+            recognizer.setTranslation(.zero, in: self)
+            guard let point = moveCursor(byViewDelta: translation) else { return }
+            // The mask matters: while a press-and-drag holds the left button,
+            // this is a move-with-button-held, not a bare move.
+            sendPointer(button: pointerState.mask, at: point)
+
+        default:
+            cursorRemainder = .zero
+        }
+    }
+
+    /// Trackpad mode: hold still, then drag = hold the left button and move.
+    @objc private func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {
+        guard touchpadMode else { return }
+        switch recognizer.state {
+        case .began:
+            ensureCursorPoint()
+            guard let point = cursorPoint else { return }
+            leftButtonDown = true
+            pointerState.press(InputMapper.Button.left.rawValue,
+                               x: point.x, y: point.y)
+            sendPointer(button: pointerState.mask, at: point)
+
+        case .ended, .cancelled, .failed:
+            longPressEndedAt = Date()
+            guard leftButtonDown else { return }
+            leftButtonDown = false
+            let point = cursorPoint ?? clampedLastPoint()
+            pointerState.release(InputMapper.Button.left.rawValue,
+                                 x: point.x, y: point.y)
+            sendPointer(button: pointerState.mask, at: point)
+
+        default:
+            break
         }
     }
 
@@ -477,8 +731,10 @@ final class FramebufferView: UIView {
         // redundant 6-byte message the server ignores; if bookkeeping ever
         // drifted out of sync, it is the cheap message that unsticks the remote
         // cursor. Erring toward the harmless send is the right trade.
-        let point = clampedLastPoint()
+        let point = touchpadMode ? (cursorPoint ?? clampedLastPoint())
+                                 : clampedLastPoint()
         pointerState.reset()
+        cursorRemainder = .zero
         if mapper.isReady {
             sendPointer(button: 0, at: point)
         }
@@ -513,9 +769,16 @@ final class FramebufferView: UIView {
     /// protocol has no text-input channel.
     private func send(text: String) {
         for scalar in text.unicodeScalars {
-            let symbol = InputMapper.keysym(forCharacter: scalar)
-            if symbol != 0 {
-                send(keysym: symbol)
+            guard let stroke = InputMapper.keystroke(forCharacter: scalar) else { continue }
+            if stroke.shift {
+                // The host has no modifier-state channel: Shift is a real key
+                // press bracketing the character, or an upper-case letter
+                // arrives as a lower-case one. See `InputMapper.keystroke`.
+                onKey?(InputMapper.Keysym.shiftLeft, true)
+                send(keysym: stroke.keysym)
+                onKey?(InputMapper.Keysym.shiftLeft, false)
+            } else {
+                send(keysym: stroke.keysym)
             }
         }
     }
@@ -613,10 +876,11 @@ extension FramebufferView: UITextFieldDelegate {
     func textField(_ textField: UITextField,
                    shouldChangeCharactersIn range: NSRange,
                    replacementString string: String) -> Bool {
-        if string.isEmpty {
-            // An empty replacement is the delete key.
-            send(keysym: InputMapper.Keysym.backSpace)
-        } else {
+        // Deletions never arrive here: they are handled by `KeyRelayTextField`
+        // overriding `deleteBackward()`. An empty replacement with the caret in
+        // the middle of the field is a selection delete, which has no keysym --
+        // dropping it is correct, and is why this only forwards real text.
+        if !string.isEmpty {
             send(text: string)
         }
         return false
@@ -636,5 +900,43 @@ extension FramebufferView: UITextFieldDelegate {
         // Hand the hardware-keyboard path its first responder back; while the
         // field owned it, `pressesBegan` never reached this view.
         _ = becomeFirstResponder()
+    }
+}
+
+// MARK: - Software keyboard field
+
+/// The hidden field `FramebufferView` uses to raise the system keyboard.
+///
+/// It is a subclass for exactly one reason: `deleteBackward()`. The field never
+/// accumulates text (the delegate refuses every edit), so by the time the user
+/// taps delete it is empty -- and UIKit does not route a delete on an empty field
+/// through `shouldChangeCharactersIn`, because there is no character to remove.
+/// Overriding the `UIKeyInput` method catches the key press regardless of the
+/// field's contents. `super` is deliberately not called: the field is a relay,
+/// never a text store.
+final class KeyRelayTextField: UITextField {
+
+    /// Fired once per delete-key press.
+    var onDeleteBackward: (() -> Void)?
+
+    override func deleteBackward() {
+        onDeleteBackward?()
+    }
+}
+
+// MARK: - Gesture arbitration
+
+extension FramebufferView: UIGestureRecognizerDelegate {
+
+    /// In trackpad mode the press-and-drag and the swipe have to compose: one
+    /// owns the button, the other owns the motion. Everywhere else the default
+    /// exclusivity is exactly what is wanted.
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        guard touchpadMode else { return false }
+        let pair: [UIGestureRecognizer] = [gestureRecognizer, other]
+        let hasLongPress = pair.contains { $0 is UILongPressGestureRecognizer }
+        let hasPan = pair.contains { $0 is UIPanGestureRecognizer }
+        return hasLongPress && hasPan
     }
 }

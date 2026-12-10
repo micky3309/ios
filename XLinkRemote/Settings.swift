@@ -122,6 +122,13 @@ struct AppSettings: Equatable {
     /// broken picture, while black bars read as "a wider desktop than this
     /// screen", which is exactly what is happening.
     var displayScaling: DisplayScaling
+    /// True when a finger moves a cursor instead of clicking where it lands.
+    ///
+    /// The same switch the Android client has (触控板模式, SharedPreferences
+    /// `hud_touchpad`, default off): off = absolute touch, on = trackpad. It
+    /// lives with the other preferences rather than in the connection because it
+    /// belongs to the person, not to the session, and must outlive a reconnect.
+    var touchpadMode: Bool
 
     static let defaultHost = ""
     static let defaultPort: UInt16 = 47891
@@ -134,7 +141,8 @@ struct AppSettings: Equatable {
                            remoteProtocol: .qdsk,
                            twoFingerTapIsRightClick: true,
                            syncClipboardFromHost: true,
-                           displayScaling: .fit)
+                           displayScaling: .fit,
+                           touchpadMode: false)
     }
 }
 
@@ -153,6 +161,9 @@ enum SettingsStore {
     private static let syncClipboardKey = "xlink.syncClipboardFromHost"
     private static let protocolKey = "xlink.remoteProtocol"
     private static let displayScalingKey = "xlink.displayScaling"
+    /// Deliberately the SAME key name the Android client uses for the same
+    /// switch, so the two clients name one concept one way.
+    private static let touchpadModeKey = "hud_touchpad"
 
     // Keychain coordinates for the optional saved password.
     private static let keychainService = "com.example.xlinkremote.password"
@@ -199,6 +210,13 @@ enum SettingsStore {
            let chosen = DisplayScaling(rawValue: raw) {
             settings.displayScaling = chosen
         }
+        // `false` (absolute touch) is the default, which is exactly what
+        // `bool(forKey:)` reports for an absent key, so no marker trick is
+        // needed here; the object check is kept so "never set" and "set to off"
+        // stay distinguishable if the default ever changes.
+        if defaults.object(forKey: touchpadModeKey) != nil {
+            settings.touchpadMode = defaults.bool(forKey: touchpadModeKey)
+        }
         return settings
     }
 
@@ -211,6 +229,7 @@ enum SettingsStore {
         defaults.set(settings.syncClipboardFromHost, forKey: syncClipboardKey)
         defaults.set(settings.remoteProtocol.rawValue, forKey: protocolKey)
         defaults.set(settings.displayScaling.rawValue, forKey: displayScalingKey)
+        defaults.set(settings.touchpadMode, forKey: touchpadModeKey)
 
         if settings.rememberPassword {
             savePassword(settings.password)

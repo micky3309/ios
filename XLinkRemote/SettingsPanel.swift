@@ -93,6 +93,7 @@ struct SettingsPanel: View {
             List {
                 networkSection
                 displaySection
+                pointerSection
                 actionSection
             }
             .listStyle(.insetGrouped)
@@ -159,6 +160,21 @@ struct SettingsPanel: View {
             Text("两种方式都不改变画面比例。「适应」把整块桌面放进屏幕，"
                  + "上下或左右留黑边；「填充」铺满屏幕，桌面边缘会被裁掉一圈。"
                  + "切换即时生效，不重连、不重开编码器。")
+        }
+    }
+
+    // MARK: - Section 2b: pointer mode
+
+    private var pointerSection: some View {
+        Section {
+            Toggle("触控板模式", isOn: $settings.touchpadMode)
+        } header: {
+            Text("指针")
+        } footer: {
+            Text("关闭时手指点哪儿就在哪儿单击，拖动即按住拖动。"
+                 + "打开后手指滑动只移动画面上的光标，轻点才单击；"
+                 + "双指轻点 = 右键，三指轻点 = 中键，双指滑动 = 滚轮，"
+                 + "长按后拖动 = 按住左键拖动。切换即时生效，不需要重连。")
         }
     }
 
