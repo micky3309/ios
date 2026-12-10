@@ -283,16 +283,24 @@ final class FramebufferView: UIView {
 
         let scaleX = available.width / contentSize.width
         let scaleY = available.height / contentSize.height
-        // One factor for both axes, always. `fit` keeps the whole desktop
-        // visible (letterboxed); `fill` uses the whole glass (cropped at the
-        // edges). Neither changes the aspect ratio of what is drawn, because a
-        // stretched remote desktop is not a smaller version of the desktop --
-        // it is a different picture, with a flattened taskbar and widened
-        // glyphs.
+        let minScale = min(scaleX, scaleY)
+        let maxScale = max(scaleX, scaleY)
+        // `fill` is only a crop of the leftover margin: it makes sense when the
+        // stream and the glass differ by a hair (a few pixels of edge). Once the
+        // shapes genuinely differ -- a 16:10 desktop on a 2.17:1 phone is 36% --
+        // filling the glass cuts off a third of the desktop, which is the
+        // "画面被放大裁切、看不到整屏" report. Past that threshold the whole
+        // picture is shown instead, letterboxed, rather than hiding content to
+        // claim the screen is full.
+        let fillIsOnlyTrimmed = maxScale <= minScale * 1.04
+        // One factor for both axes, always. Neither branch changes the aspect
+        // ratio of what is drawn, because a stretched remote desktop is not a
+        // smaller version of the desktop -- it is a different picture, with a
+        // flattened taskbar and widened glyphs.
         let scale: CGFloat
         switch displayScaling {
-        case .fit:  scale = min(scaleX, scaleY)
-        case .fill: scale = max(scaleX, scaleY)
+        case .fit:  scale = minScale
+        case .fill: scale = fillIsOnlyTrimmed ? maxScale : minScale
         }
         let drawWidth = (contentSize.width * scale).rounded(.down)
         let drawHeight = (contentSize.height * scale).rounded(.down)

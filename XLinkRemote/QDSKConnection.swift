@@ -774,12 +774,50 @@ final class QDSKConnection: QDSKChannel {
 
     // MARK: Viewport
 
+    /// Whether the client is allowed to ask the host to re-shape the stream.
+    ///
+    /// On, because the two host bugs that made a request kill the stream are
+    /// fixed and the deployed `build/qdesk.exe` (2026-12-10 22:15) carries the
+    /// fixes. What they were:
+    ///
+    ///  * The virtual-display mode table shipped `WxH@Hz` items, which the
+    ///    driver parses with `ParseModes` and rejects whole (`ERR malformed
+    ///    MODES`), so the virtual display never plugged and every request fell
+    ///    through to encoder scaling. `BuildModeList`
+    ///    (`qdesk/vdd/session_display.cpp:500-505`) now emits bare `WxH` and
+    ///    lets the driver fill the 60 Hz in -- the host log reads
+    ///    `modes=1280x720;960x540;1600x900;1920x1080`.
+    ///  * The fallback after a failed virtual display called `Reconfigure()` on
+    ///    an engine `Stop()` had already left without a thread. That call
+    ///    answers true and starts nothing, so the capture loop stayed dead:
+    ///    measured 2026-12-10 21:42, `keyframe sent #1` was the only frame of a
+    ///    4-minute session (the "卡一帧" report). The success path already uses
+    ///    `cap_.Restart(o, &ve)` (`qdesk/session.cpp:1659`); the fallback now
+    ///    does too (`qdesk/session.cpp:1698-1711`).
+    ///
+    /// Verified against the deployed binary, not just the source: one session
+    /// honoured two viewport changes -- `viewport applied 1280x720 by VIRTUAL
+    /// DISPLAY` at 22:34:13 and `viewport applied 1600x900` at 22:34:38 in
+    /// `build/qdesk-stderr-20261210-223342.log` -- while the capture heartbeat
+    /// kept advancing afterwards (frames 103 -> 2775, fps 30-60) and
+    /// `malformed MODES` appeared zero times.
+    ///
+    /// The coalescing below keeps a settling layout (`layoutSubviews` reports
+    /// intermediate sizes while the connection comes up) from rebuilding the
+    /// host encoder twice: `queueViewportSend` waits out one settle delay and
+    /// drops repeats of a geometry already on the wire.
+    private static let requestsViewport = true
+
     /// Tells the host which geometry to encode.
     ///
     /// Called by the UI when the view size settles. The host clamps the request
     /// (`kVpMinW`…`kVpMaxW`, and a 4 MP area cap) and never crops, so an
     /// over-large value is safe — it simply gets clamped.
     func updateViewport(width: CGFloat, height: CGFloat, scale: CGFloat) {
+        // The host never crops: it re-shapes the stream to this box, and
+        // `FramebufferView.updateImageRect` fits whatever geometry it announces
+        // (`setGeometry` turns a fresh FT_HELLO into the draw rect).
+        guard Self.requestsViewport else { return }
         // Request in pixels, then clamp to what the host will accept. Sending an
         // out-of-range value is not an error to the host, but it makes the log
         // harder to read for no benefit.
@@ -800,14 +838,29 @@ final class QDSKConnection: QDSKChannel {
             finalHeight = UInt16(max(120, (Double(clampedHeight) * factor).rounded(.down)))
         }
         // Remember it before the auth gate: the UI knows the view size long
-        // before `FT_ACK` allows a viewport through.
-        //
+        // before `FT_ACK` allows a viewport through. The state belongs to
+        // `stateQueue`, which also runs the delayed send below.
+        stateQueue.async { [weak self] in
+            self?.queueViewportSend(width: finalWidth, height: finalHeight)
+        }
+    }
+
+    /// How long a new box has to stay put before it goes on the wire.
+    ///
+    /// `layoutSubviews` reports intermediate sizes while a connection is coming
+    /// up (the measured session asked for 1640x1024 and then 2360x1474 three
+    /// seconds later). Every distinct size is a full capture rebuild on the
+    /// host, so only the settled size is worth asking for.
+    private static let viewportSettleDelay: TimeInterval = 0.5
+
+    /// Coalesce layout churn into one request for the size the view settled on.
+    private func queueViewportSend(width: UInt16, height: UInt16) {
         // `layoutSubviews` fires on every layout pass, so an uncoalesced request
         // would put a frame on the wire dozens of times per rotation. Only a real
         // change is worth anything — and a repeat would restart the host's
         // encoder for the same geometry, costing a keyframe each time.
         if let previous = pendingViewport,
-           previous.width == finalWidth, previous.height == finalHeight {
+           previous.width == width, previous.height == height {
             return
         }
         // A genuinely new box supersedes the history: rotating A -> B -> A must
@@ -816,13 +869,15 @@ final class QDSKConnection: QDSKChannel {
         // replays the CURRENT pending size, so dropping the history here cannot
         // resurrect the old one.
         sentViewports.removeAll()
-        pendingViewport = (finalWidth, finalHeight)
-        guard streamWidth > 0, streamHeight > 0 else { return }
-        guard !hasSentViewport(width: finalWidth, height: finalHeight) else { return }
-        sentViewports.insert(ViewportKey(width: finalWidth, height: finalHeight))
-        let frame = QDSK.viewportFrame(width: finalWidth, height: finalHeight, fit: true)
-        _ = write(frame)
-        log("FT_VIEWPORT：\(finalWidth)x\(finalHeight)（FIT）")
+        pendingViewport = (width, height)
+
+        viewportSendWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.sendViewportIfKnown()
+        }
+        viewportSendWork = work
+        stateQueue.asyncAfter(deadline: .now() + Self.viewportSettleDelay,
+                              execute: work)
     }
 
     /// True when the host already accepted this exact geometry.
@@ -944,6 +999,10 @@ final class QDSKConnection: QDSKChannel {
     /// The most recent geometry the UI asked for, kept so it can be replayed
     /// once the host is willing to accept it (i.e. after `FT_ACK`).
     private var pendingViewport: (width: UInt16, height: UInt16)?
+
+    /// The delayed send of a settled geometry (see `queueViewportSend`), kept so
+    /// the next layout pass can cancel it before it reaches the host.
+    private var viewportSendWork: DispatchWorkItem?
 
     /// Every geometry put on the wire this session. The host replies to each
     /// accepted `FT_VIEWPORT` with a new `FT_HELLO`, and `.hello` retries the
