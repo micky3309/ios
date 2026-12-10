@@ -21,7 +21,7 @@ name: Build iOS IPA
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, 'fix/**']
   workflow_dispatch:        # lets you press "Run workflow" in the Actions tab
 
 jobs:
