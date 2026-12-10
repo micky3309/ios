@@ -147,6 +147,21 @@ final class FramebufferView: UIView {
     private lazy var longPress = UILongPressGestureRecognizer(
         target: self, action: #selector(handleLongPress(_:)))
 
+    /// 左键 / 右键 小控件. Two translucent, draggable buttons, the same pair the
+    /// Android client shows: in trackpad mode a finger only moves the cursor, so
+    /// there has to be somewhere to press and hold a button.
+    private lazy var leftPad = makePad(button: InputMapper.Button.left.rawValue,
+                                       title: "左")
+    private lazy var rightPad = makePad(button: InputMapper.Button.right.rawValue,
+                                        title: "右")
+    private static let padSize: CGFloat = 56
+    private static let leftPadKey = "xlink.padLeftCenter"
+    private static let rightPadKey = "xlink.padRightCenter"
+    /// Positions are restored once, on the first layout with a real size; after
+    /// that a resize only clamps them so a rotation cannot push one off-screen.
+    private var padsPositioned = false
+    private var backgroundObserver: NSObjectProtocol?
+
     /// How the remote image is fitted into the view. Both modes use a single
     /// scale factor for x and y; see `DisplayScaling`.
     var displayScaling: DisplayScaling = .fit {
@@ -267,10 +282,26 @@ final class FramebufferView: UIView {
         }
         addSubview(keyboardProxy)
         observeKeyboardFrame()
+
+        // The two button pads sit on top of everything, including the picture.
+        _ = leftPad
+        _ = rightPad
+        // Backgrounding can cancel a touch without an ended phase; a button left
+        // down on the host is unusable until it is released.
+        backgroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.releasePads()
+        }
     }
 
     deinit {
         if let observer = keyboardFrameObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let observer = backgroundObserver {
             NotificationCenter.default.removeObserver(observer)
         }
     }
@@ -313,6 +344,7 @@ final class FramebufferView: UIView {
         super.layoutSubviews()
         keyboardProxy.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
         updateImageRect()
+        positionPadsIfNeeded()
         onLocalSize?(bounds.size)
     }
 
@@ -727,6 +759,9 @@ final class FramebufferView: UIView {
     func releaseAllButtons() {
         leftButtonDown = false
         rightButtonDown = false
+        // The pads hold buttons of their own; a dropped connection has to clear
+        // those too, not just the gesture-driven ones.
+        releasePads()
         // Fire the zero mask unconditionally. If no button was held this is one
         // redundant 6-byte message the server ignores; if bookkeeping ever
         // drifted out of sync, it is the cheap message that unsticks the remote
@@ -738,6 +773,97 @@ final class FramebufferView: UIView {
         if mapper.isReady {
             sendPointer(button: 0, at: point)
         }
+    }
+
+    // MARK: Button pads
+
+    private func makePad(button: UInt8, title: String) -> MouseButtonPad {
+        let pad = MouseButtonPad(button: button, title: title)
+        pad.onPress = { [weak self] button in
+            self?.padPress(button)
+        }
+        pad.onRelease = { [weak self] button in
+            self?.padRelease(button)
+        }
+        pad.onDragEnded = { [weak self] pad in
+            self?.savePadPosition(pad)
+        }
+        return pad
+    }
+
+    private func padPress(_ button: UInt8) {
+        let point = padPoint()
+        pointerState.press(button, x: point.x, y: point.y)
+        sendPointer(button: pointerState.mask, at: point)
+    }
+
+    private func padRelease(_ button: UInt8) {
+        leftButtonDown = false
+        rightButtonDown = false
+        let point = padPoint()
+        pointerState.release(button, x: point.x, y: point.y)
+        sendPointer(button: pointerState.mask, at: point)
+    }
+
+    /// A pad presses "here": under the cursor in trackpad mode, at the last
+    /// known pixel otherwise. The pad itself is a control, not a pointer.
+    private func padPoint() -> (x: Int, y: Int) {
+        if touchpadMode, let cursor = cursorPoint {
+            return cursor
+        }
+        return clampedLastPoint()
+    }
+
+    private func releasePads() {
+        leftPad.releaseIfHeld()
+        rightPad.releaseIfHeld()
+    }
+
+    private func positionPadsIfNeeded() {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let size = Self.padSize
+        for pad in [leftPad, rightPad] where pad.superview == nil {
+            addSubview(pad)
+        }
+        if !padsPositioned {
+            padsPositioned = true
+            leftPad.frame = CGRect(x: 0, y: 0, width: size, height: size)
+            rightPad.frame = CGRect(x: 0, y: 0, width: size, height: size)
+            // Bottom corners by default, the way a desktop reaches for them.
+            leftPad.center = CGPoint(x: size / 2 + 16, y: bounds.height - size / 2 - 16)
+            rightPad.center = CGPoint(x: bounds.width - size / 2 - 16,
+                                      y: bounds.height - size / 2 - 16)
+            restorePadPosition(leftPad, key: Self.leftPadKey)
+            restorePadPosition(rightPad, key: Self.rightPadKey)
+        }
+        clampPad(leftPad)
+        clampPad(rightPad)
+    }
+
+    private func restorePadPosition(_ pad: UIView, key: String) {
+        if let raw = UserDefaults.standard.string(forKey: key) {
+            let parts = raw.split(separator: ",")
+            if parts.count == 2,
+               let x = Double(String(parts[0]).trimmingCharacters(in: .whitespaces)),
+               let y = Double(String(parts[1]).trimmingCharacters(in: .whitespaces)) {
+                pad.center = CGPoint(x: x, y: y)
+            }
+        }
+        clampPad(pad)
+    }
+
+    private func clampPad(_ pad: UIView) {
+        let half = pad.bounds.width / 2
+        let margin: CGFloat = 4
+        guard bounds.width > half * 2, bounds.height > half * 2 else { return }
+        pad.center = CGPoint(
+            x: min(max(pad.center.x, half + margin), bounds.width - half - margin),
+            y: min(max(pad.center.y, half + margin), bounds.height - half - margin))
+    }
+
+    private func savePadPosition(_ pad: UIView) {
+        let key = pad === leftPad ? Self.leftPadKey : Self.rightPadKey
+        UserDefaults.standard.set("\(Int(pad.center.x)),\(Int(pad.center.y))", forKey: key)
     }
 
     // MARK: Hardware keyboard
@@ -928,6 +1054,13 @@ final class KeyRelayTextField: UITextField {
 
 extension FramebufferView: UIGestureRecognizerDelegate {
 
+    /// The button pads own their touches. Without this a drag that started on a
+    /// pad would also move the cursor and click the picture underneath it.
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldReceive touch: UITouch) -> Bool {
+        return !(touch.view is MouseButtonPad)
+    }
+
     /// In trackpad mode the press-and-drag and the swipe have to compose: one
     /// owns the button, the other owns the motion. Everywhere else the default
     /// exclusivity is exactly what is wanted.
@@ -938,5 +1071,132 @@ extension FramebufferView: UIGestureRecognizerDelegate {
         let hasLongPress = pair.contains { $0 is UILongPressGestureRecognizer }
         let hasPan = pair.contains { $0 is UIPanGestureRecognizer }
         return hasLongPress && hasPan
+    }
+}
+
+// MARK: - Button pads
+
+/// A small translucent control that presses and holds one mouse button.
+///
+/// Dragging it repositions it instead of holding the button: the pad is a piece
+/// of furniture, and a drag that fired clicks on the way across the screen would
+/// be unusable. Whichever path ends the touch, the release is sent — a lost
+/// release leaves the host stuck with the button down.
+final class MouseButtonPad: UIView {
+
+    static let idleAlpha: CGFloat = 0.4
+    static let pressedAlpha: CGFloat = 0.8
+
+    let button: UInt8
+    /// Called on touch-down; the counterpart `onRelease` always follows unless
+    /// the pad went away in between (`releaseIfHeld` covers that).
+    var onPress: ((UInt8) -> Void)?
+    var onRelease: ((UInt8) -> Void)?
+    /// Called once per repositioning, so the caller can persist it.
+    var onDragEnded: ((MouseButtonPad) -> Void)?
+
+    private let titleLabel = UILabel()
+    private var held = false
+    private var dragging = false
+    private var touchStart: CGPoint = .zero
+    private var centerStart: CGPoint = .zero
+    /// Travel, in points, before a touch becomes a reposition.
+    private let dragSlop: CGFloat = 8
+
+    init(button: UInt8, title: String) {
+        self.button = button
+        super.init(frame: .zero)
+        // Translucent on purpose: the desktop underneath has to stay readable.
+        backgroundColor = UIColor.white.withAlphaComponent(0.2)
+        layer.cornerRadius = 12
+        layer.borderWidth = 1
+        layer.borderColor = UIColor.white.withAlphaComponent(0.6).cgColor
+        alpha = Self.idleAlpha
+        isMultipleTouchEnabled = false
+
+        titleLabel.text = title
+        titleLabel.textColor = UIColor.white
+        titleLabel.font = .systemFont(ofSize: 20, weight: .medium)
+        titleLabel.textAlignment = .center
+        titleLabel.isUserInteractionEnabled = false
+        addSubview(titleLabel)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        titleLabel.frame = bounds
+    }
+
+    /// Send the release if a button is still held. Called when the connection
+    /// drops, the app backgrounds, or the view leaves the screen.
+    func releaseIfHeld() {
+        let wasHeld = held
+        held = false
+        dragging = false
+        alpha = Self.idleAlpha
+        if wasHeld {
+            onRelease?(button)
+        }
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let touch = touches.first else { return }
+        held = true
+        dragging = false
+        alpha = Self.pressedAlpha
+        touchStart = touch.location(in: superview)
+        centerStart = center
+        onPress?(button)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let touch = touches.first, let parent = superview else { return }
+        let location = touch.location(in: parent)
+        if !dragging {
+            let dx = location.x - touchStart.x
+            let dy = location.y - touchStart.y
+            guard (dx * dx + dy * dy).squareRoot() > dragSlop else { return }
+            dragging = true
+            // The press was a press, not a hold: release before moving, or the
+            // host sees a button held down for the whole drag.
+            if held {
+                held = false
+                onRelease?(button)
+            }
+        }
+        alpha = Self.pressedAlpha
+        let half = bounds.width / 2
+        let margin: CGFloat = 4
+        center = CGPoint(
+            x: min(max(centerStart.x + (location.x - touchStart.x),
+                       half + margin),
+                   max(half + margin, parent.bounds.width - half - margin)),
+            y: min(max(centerStart.y + (location.y - touchStart.y),
+                       half + margin),
+                   max(half + margin, parent.bounds.height - half - margin)))
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        finish()
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        finish()
+    }
+
+    private func finish() {
+        if held {
+            held = false
+            onRelease?(button)
+        }
+        alpha = Self.idleAlpha
+        if dragging {
+            dragging = false
+            onDragEnded?(self)
+        }
     }
 }

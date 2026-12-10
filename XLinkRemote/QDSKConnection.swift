@@ -828,10 +828,11 @@ final class QDSKConnection: QDSKChannel {
         // 2048, not 1600: an iPad 10 in landscape is 1180x820 pt, which is
         // 2360x1640 px at 2x. Clamping the height at 1600 asked the host for a
         // 2360x1600 stream for a 2360x1640 screen, and `.fit` then letterboxed
-        // the 40 px it was short by -- 10 pt of black at the top and bottom. The
-        // host's own `kVpMaxH` is still 1600 (`qdesk/common.h:302`), so that
-        // side has to move too; until it does, the request is simply clamped
-        // back down on arrival and nothing is worse than before.
+        // the 40 px it was short by -- 10 pt of black at the top and bottom.
+        // The host's own cap is `kVpMaxH = 2048` (`qdesk/common.h:308`), so this
+        // number matches the host and the 2360x1640 request goes through
+        // unclamped. The host shrinks by area if a request is too large, so
+        // erring high here is safe: it scales, it never rejects.
         let clampedHeight = UInt16(min(max(pixelHeight, 120), 2048))
         // The per-axis caps alone do not keep the request legal: 3200x1600 is
         // 5.12 MP, over the host's 4 MP area cap. Shrinking both axes by the same
