@@ -45,9 +45,12 @@ targets:
         PRODUCT_NAME: XLinkRemote
         INFOPLIST_FILE: XLinkRemote/Info.plist
         GENERATE_INFOPLIST_FILE: "NO"
-        # Unused by this app, but leaving them on produces asset-catalog
-        # warnings on a project with no asset catalog.
-        ASSETCATALOG_COMPILER_APPICON_NAME: ""
+        # The icon is XLinkRemote/Assets.xcassets/AppIcon.appiconset: one
+        # 1024x1024 universal entry, the iOS 17 single-size format. actool
+        # compiles it into Assets.car and injects CFBundleIcons /
+        # CFBundlePrimaryIcon into the built Info.plist, so the icon is never
+        # hand-written into Info.plist.
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         DEVELOPMENT_ASSET_PATHS: ""
 
 # A shared scheme is REQUIRED: `xcodebuild -scheme XLinkRemote` fails with
