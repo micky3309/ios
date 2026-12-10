@@ -123,6 +123,6 @@ struct ShellView: View {
                 }
             }
         }
-        .background(.regularMaterial.ignoresSafeArea(edges: .bottom))
+        .background(.regularMaterial, ignoresSafeAreaEdges: .bottom)
     }
 }
