@@ -71,7 +71,7 @@ struct SettingsPanel: View {
     /// Swift downgrades the synthesised memberwise initializer to `private` when
     /// any stored property is `private`, and `showDisconnectConfirm` above is.
     /// `ContentView` lives in another file, so the implicit initializer would not
-    /// be visible there. `ConnectView` has a hand-written init for the same
+    /// be visible there. `SelfTestSheet` has a hand-written init for the same
     /// reason. Properties with default values (`showDisconnectConfirm`) do not
     /// need to be assigned here.
     init(stats: RFBStats,
