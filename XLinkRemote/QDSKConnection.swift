@@ -752,7 +752,15 @@ final class QDSKConnection: QDSKChannel {
             // without this the next frame would find `nil` and return, leaving the
             // picture permanently blank until the user reconnected.
             if self.decoder == nil {
-                self.decoder = QDSKVideoDecoder()
+                let decoder = QDSKVideoDecoder()
+                decoder.log = { [weak self] message in self?.log(message) }
+                // The decoder must not nil `decoder` from its own callback: the
+                // VT output handler runs on VT's queue while `decodeQueue` is
+                // blocked inside `VTDecompressionSessionWaitForAsynchronousFrames`,
+                // so the drop belongs here, where the next keyframe rebuilds a
+                // session from that frame's parameter sets.
+                decoder.onGiveUp = { [weak self] in self?.decoder = nil }
+                self.decoder = decoder
             }
             guard let decoder = self.decoder else { return }
             if let image = decoder.decode(body, isKeyframe: isKeyframe) {
@@ -1276,6 +1284,16 @@ final class QDSKVideoDecoder {
     private var formatDescription: CMVideoFormatDescription?
     /// Frames decoded so far, exposed for the diagnostics line.
     private(set) var decodedCount: UInt64 = 0
+    /// Failed frames in a row; cleared by any picture that comes through.
+    private var consecutiveFailures = 0
+    /// Set by the owner so decoder diagnostics reach the log the Settings panel
+    /// shows.
+    var log: ((String) -> Void)?
+    /// Set by the owner: the stream cannot be decoded any more, rebuild from the
+    /// next keyframe.
+    var onGiveUp: (() -> Void)?
+    /// Failed frames in a row before the decoder admits defeat.
+    private static let maxConsecutiveFailures = 30
 
     /// Decodes `annexB` and returns a finished image, or nil when the frame
     /// carried no picture (a parameter-set-only keyframe) or could not decode.
@@ -1292,30 +1310,39 @@ final class QDSKVideoDecoder {
 
         guard let description = formatDescription, let session = session else { return nil }
 
+        // The wire format is Annex-B: `common.h` documents `FT_VIDEO` as "one
+        // encoded access unit, Annex-B" and every unit starts with a start code.
+        // The format description above declares `nalUnitHeaderLength: 4`, i.e.
+        // AVCC length prefixes, so the buffer has to be converted here. Handing
+        // VT the raw Annex-B makes it read `00 00 00 01` as a one-byte NAL
+        // length, fail every frame, and the picture stays black while
+        // `framesReceived` keeps climbing.
+        guard let avcc = Self.annexBToAVCC(annexB) else { return nil }
+
         var blockBuffer: CMBlockBuffer?
         var status = CMBlockBufferCreateWithMemoryBlock(
             allocator: kCFAllocatorDefault,
             memoryBlock: nil,
-            blockLength: annexB.count,
+            blockLength: avcc.count,
             blockAllocator: kCFAllocatorDefault,
             customBlockSource: nil,
             offsetToData: 0,
-            dataLength: annexB.count,
+            dataLength: avcc.count,
             flags: 0,
             blockBufferOut: &blockBuffer)
         guard status == kCMBlockBufferNoErr, let block = blockBuffer else { return nil }
 
-        status = annexB.withUnsafeBytes { raw -> OSStatus in
+        status = avcc.withUnsafeBytes { raw -> OSStatus in
             guard let base = raw.baseAddress else { return -1 }
             return CMBlockBufferReplaceDataBytes(with: base,
                                                  blockBuffer: block,
                                                  offsetIntoDestination: 0,
-                                                 dataLength: annexB.count)
+                                                 dataLength: avcc.count)
         }
         guard status == kCMBlockBufferNoErr else { return nil }
 
         var sampleBuffer: CMSampleBuffer?
-        var sampleSize = annexB.count
+        var sampleSize = avcc.count
         status = CMSampleBufferCreateReady(
             allocator: kCFAllocatorDefault,
             dataBuffer: block,
@@ -1336,11 +1363,15 @@ final class QDSKVideoDecoder {
             sampleBuffer: sample,
             flags: flags,
             infoFlagsOut: &outFlags) { [weak self] status, _, imageBuffer, _, _ in
-                guard status == noErr, let imageBuffer = imageBuffer else { return }
+                guard status == noErr, let imageBuffer = imageBuffer else {
+                    self?.noteDecodeFailure(status)
+                    return
+                }
                 var created: CGImage?
                 VTCreateCGImageFromCVPixelBuffer(imageBuffer, options: nil, imageOut: &created)
                 image = created
                 self?.decodedCount &+= 1
+                self?.consecutiveFailures = 0
             }
         guard decoded == noErr else { return nil }
 
@@ -1359,6 +1390,87 @@ final class QDSKVideoDecoder {
         VTDecompressionSessionWaitForAsynchronousFrames(session)
 
         return image
+    }
+
+    // MARK: Failure handling
+
+    /// Records one failed frame.
+    ///
+    /// Rate-limited on purpose: a stream that cannot be decoded fails on every
+    /// frame, and one line per frame would bury the handshake lines this log
+    /// exists for. After `maxConsecutiveFailures` frames in a row the owner is
+    /// asked to drop the decoder, so the next keyframe rebuilds the session from
+    /// its own parameter sets — a stream that lost its SPS repairs itself
+    /// instead of staying black until the user reconnects.
+    private func noteDecodeFailure(_ status: OSStatus) {
+        consecutiveFailures += 1
+        if consecutiveFailures == 1 || consecutiveFailures % 30 == 0 {
+            log?("H.264 解码失败 status=\(status)，连续 \(consecutiveFailures) 帧")
+        }
+        guard consecutiveFailures >= Self.maxConsecutiveFailures else { return }
+        consecutiveFailures = 0
+        log?("H.264 连续 \(Self.maxConsecutiveFailures) 帧解码失败，丢弃解码器等下一个 IDR")
+        onGiveUp?()
+    }
+
+    // MARK: Annex-B to AVCC
+
+    /// Rewrites Annex-B (start codes `00 00 01` / `00 00 00 01`) into the
+    /// length-prefixed layout the format description declares.
+    ///
+    /// The host sends Annex-B (see `common.h` on `FT_VIDEO`), the parameter-set
+    /// scan above already looks for start codes, and the Android client parses
+    /// the same layout — only this decoder pretended otherwise by declaring
+    /// `nalUnitHeaderLength: 4` while feeding the raw buffer.
+    ///
+    /// Returns nil when the access unit contains no NAL unit at all.
+    static func annexBToAVCC(_ annexB: Data) -> Data? {
+        let bytes = [UInt8](annexB)
+        var out = Data(capacity: bytes.count)
+        var units = 0
+        var i = 0
+        while i + 3 <= bytes.count {
+            let startLength: Int
+            if i + 4 <= bytes.count, bytes[i] == 0, bytes[i + 1] == 0,
+               bytes[i + 2] == 0, bytes[i + 3] == 1 {
+                startLength = 4
+            } else if bytes[i] == 0, bytes[i + 1] == 0, bytes[i + 2] == 1 {
+                startLength = 3
+            } else {
+                i += 1
+                continue
+            }
+
+            let unitStart = i + startLength
+            var unitEnd = bytes.count
+            var j = unitStart
+            while j + 3 <= bytes.count {
+                if j + 4 <= bytes.count, bytes[j] == 0, bytes[j + 1] == 0,
+                   bytes[j + 2] == 0, bytes[j + 3] == 1 {
+                    unitEnd = j
+                    break
+                }
+                if bytes[j] == 0, bytes[j + 1] == 0, bytes[j + 2] == 1 {
+                    unitEnd = j
+                    break
+                }
+                j += 1
+            }
+
+            let length = unitEnd - unitStart
+            // A start code with nothing behind it is dropped rather than sent as
+            // a zero-length NAL, which VT would reject.
+            if length > 0 {
+                out.append(UInt8((length >> 24) & 0xFF))
+                out.append(UInt8((length >> 16) & 0xFF))
+                out.append(UInt8((length >> 8) & 0xFF))
+                out.append(UInt8(length & 0xFF))
+                out.append(contentsOf: bytes[unitStart..<unitEnd])
+                units += 1
+            }
+            i = unitEnd
+        }
+        return units > 0 ? out : nil
     }
 
     // MARK: Session
