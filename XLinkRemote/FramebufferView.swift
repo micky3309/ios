@@ -36,6 +36,14 @@
 //    * Two finger drag    -> scroll wheel at the cursor.
 //    * Long press + drag  -> left button held while the cursor moves.
 //
+//  滑动控视角 (`lookOnDrag == true`, an addition to absolute touch): the same
+//  absolute touch model, except that a one finger drag no longer presses -- it
+//  is spent turning the remote camera with a relative move, the way a desktop
+//  mouse does in a game. Everything else keeps its meaning, and taps still land
+//  on the overlay cursor because a drag no longer places it.
+//    * One finger drag    -> relative cursor move, nothing pressed.
+//    * One finger tap     -> left button down + up at the cursor.
+//
 
 import UIKit
 import CoreGraphics
@@ -132,6 +140,55 @@ final class FramebufferView: UIView {
 
     /// Cursor position in framebuffer pixels; only meaningful in trackpad mode.
     private var cursorPoint: (x: Int, y: Int)?
+
+    /// 滑动控视角: a one-finger drag turns the remote camera (relative mouse
+    /// move) instead of pressing at the touch point. Only read in `touchScreen`
+    /// mode -- in `trackpad` mode a drag already moves the cursor, which is the
+    /// same thing the look mode is for.
+    var lookOnDrag: Bool = false
+
+    /// Travel multipliers. Games and desktops want different pointer speeds, and
+    /// without a multiplier the only way to change speed is to change how far the
+    /// finger moves, which is not something a person can reliably do.
+    var lookSensitivity: Double = 1.0
+    var trackpadSensitivity: Double = 1.0
+
+    /// Size and colour of the locally drawn cursor arrow.
+    var pointerScale: Double = 1.0 {
+        didSet {
+            guard pointerScale != oldValue else { return }
+            applyCursorStyle()
+        }
+    }
+    var darkPointer: Bool = false {
+        didSet {
+            guard darkPointer != oldValue else { return }
+            applyCursorStyle()
+        }
+    }
+
+    /// Flip the two-finger scroll direction.
+    var invertWheelScroll: Bool = false
+
+    /// Extra magnification on top of the fit/fill scale. Changing it re-lays out
+    /// the picture, so it has to go through the same path as a rotation.
+    var frameZoom: Double = 1.0 {
+        didSet {
+            guard frameZoom != oldValue else { return }
+            updateImageRect()
+        }
+    }
+
+    /// True when the pointer is driven relatively -- that is, when a tap clicks
+    /// wherever the overlay cursor was left rather than where the finger landed.
+    ///
+    /// Both modes exist for that one question: `trackpad` because a swipe only
+    /// moves the cursor, and `lookOnDrag` because a drag is spent turning the
+    /// camera. Everything that asks "does a tap mean the cursor" reads this
+    /// instead of the raw switches, so the two can never disagree.
+    private var cursorDriven: Bool {
+        return touchpadMode || lookOnDrag
+    }
     /// Unconsumed sub-pixel travel, in framebuffer pixels, so a slow swipe over a
     /// picture that is drawn smaller than 1:1 still moves the cursor.
     private var cursorRemainder = CGPoint.zero
@@ -413,8 +470,13 @@ final class FramebufferView: UIView {
         case .fit:  scale = minScale
         case .fill: scale = fillIsOnlyTrimmed ? maxScale : minScale
         }
-        let drawWidth = (contentSize.width * scale).rounded(.down)
-        let drawHeight = (contentSize.height * scale).rounded(.down)
+        // 画面缩放 rides on top of the fit/fill scale rather than replacing it,
+        // so "适应 + 125%" means "the whole desktop, magnified", which is what
+        // the row in settings promises. Zooming past the glass is allowed on
+        // purpose: that is how you read a small remote font.
+        let zoomedScale = scale * CGFloat(min(max(frameZoom, 0.5), 1.5))
+        let drawWidth = (contentSize.width * zoomedScale).rounded(.down)
+        let drawHeight = (contentSize.height * zoomedScale).rounded(.down)
         let originX = (available.midX - drawWidth / 2).rounded(.down)
         let originY = (available.midY - drawHeight / 2).rounded(.down)
 
@@ -475,7 +537,7 @@ final class FramebufferView: UIView {
     }
 
     private func updateCursorLayer() {
-        guard touchpadMode,
+        guard cursorDriven,
               let point = cursorPoint,
               let location = viewPoint(forFramebuffer: point) else {
             cursorLayer.isHidden = true
@@ -484,6 +546,25 @@ final class FramebufferView: UIView {
         cursorLayer.isHidden = false
         // The arrow's tip is drawn 2pt in from the layer's corner.
         cursorLayer.position = CGPoint(x: location.x - 2, y: location.y - 2)
+    }
+
+    /// Apply the size and colour preferences to the overlay arrow.
+    ///
+    /// A transform rather than a new path: the arrow is a fixed bezier whose tip
+    /// sits at a known offset, and rebuilding the path would mean recomputing
+    /// that offset every time the size changes. Scaling around the layer's anchor
+    /// (top-left, i.e. the tip) keeps the point clicks land on exactly where it
+    /// was.
+    private func applyCursorStyle() {
+        let scale = CGFloat(min(max(pointerScale, 0.5), 2.0))
+        cursorLayer.setAffineTransform(CGAffineTransform(scaleX: scale, y: scale))
+        if darkPointer {
+            cursorLayer.fillColor = UIColor.black.withAlphaComponent(0.85).cgColor
+            cursorLayer.strokeColor = UIColor.white.withAlphaComponent(0.9).cgColor
+        } else {
+            cursorLayer.fillColor = UIColor.white.cgColor
+            cursorLayer.strokeColor = UIColor.black.withAlphaComponent(0.9).cgColor
+        }
     }
 
     /// Trackpad mode has to start somewhere: the last place the pointer was, or
@@ -501,16 +582,21 @@ final class FramebufferView: UIView {
     /// Moves the cursor by a finger travel measured in view points, and returns
     /// the new framebuffer pixel. Both the swipe and the press-and-drag call
     /// this, so the two can never drift apart in speed.
-    private func moveCursor(byViewDelta delta: CGPoint) -> (x: Int, y: Int)? {
+    private func moveCursor(byViewDelta delta: CGPoint,
+                            scale: CGFloat = 1.0) -> (x: Int, y: Int)? {
         ensureCursorPoint()
         guard let current = cursorPoint,
               imageRect.width > 0, imageRect.height > 0,
               mapper.framebufferWidth > 0, mapper.framebufferHeight > 0 else { return nil }
         // View points -> framebuffer pixels, keeping the fraction that a whole
-        // pixel cannot represent so slow swipes still add up to movement.
-        let exactX = delta.x * CGFloat(mapper.framebufferWidth) / imageRect.width
+        // pixel cannot represent so slow swipes still add up to movement. The
+        // sensitivity multiplier is applied to the raw travel, before that
+        // conversion, so it scales the same way whether the picture is 1:1 or
+        // shrunk into a letterbox.
+        let scaled = CGPoint(x: delta.x * scale, y: delta.y * scale)
+        let exactX = scaled.x * CGFloat(mapper.framebufferWidth) / imageRect.width
                    + cursorRemainder.x
-        let exactY = delta.y * CGFloat(mapper.framebufferHeight) / imageRect.height
+        let exactY = scaled.y * CGFloat(mapper.framebufferHeight) / imageRect.height
                    + cursorRemainder.y
         let stepX = Int(exactX.rounded(.towardZero))
         let stepY = Int(exactY.rounded(.towardZero))
@@ -579,7 +665,7 @@ final class FramebufferView: UIView {
         if let ended = longPressEndedAt, Date().timeIntervalSince(ended) < 0.25 {
             return
         }
-        if touchpadMode {
+        if cursorDriven {
             // The finger's own location is irrelevant here: the click lands
             // wherever the cursor was left.
             ensureCursorPoint()
@@ -595,6 +681,10 @@ final class FramebufferView: UIView {
     @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
         if touchpadMode {
             handleTrackpadPan(recognizer)
+            return
+        }
+        if lookOnDrag {
+            handleLookPan(recognizer)
             return
         }
         let location = recognizer.location(in: self)
@@ -633,7 +723,7 @@ final class FramebufferView: UIView {
     @objc private func handleTwoFingerTap(_ recognizer: UITapGestureRecognizer) {
         guard twoFingerTapIsRightClick else { return }
         guard recognizer.state == .ended else { return }
-        if touchpadMode {
+        if cursorDriven {
             ensureCursorPoint()
             guard let point = cursorPoint else { return }
             click(button: InputMapper.Button.right.rawValue, at: point)
@@ -655,14 +745,17 @@ final class FramebufferView: UIView {
             // Vertical travel only: horizontal two-finger movement has no RFB
             // equivalent, and mapping it to a wheel ticks diagonally is worse
             // than ignoring it.
-            scrollAccumulator += translation.y
+            // `invertWheelScroll` flips the sign of the travel, not of the tick
+            // that comes out of it: doing it here keeps the accumulator's
+            // "distance since the last click" meaning intact either way.
+            scrollAccumulator += invertWheelScroll ? -translation.y : translation.y
             recognizer.setTranslation(.zero, in: self)
 
             let location = recognizer.location(in: self)
             // In trackpad mode the wheel turns under the cursor, not under the
             // fingers: the fingers are on a virtual pad, not on the desktop.
             let point: (x: Int, y: Int)?
-            if touchpadMode {
+            if cursorDriven {
                 ensureCursorPoint()
                 point = cursorPoint
             } else {
@@ -688,7 +781,7 @@ final class FramebufferView: UIView {
 
     @objc private func handleThreeFingerTap(_ recognizer: UITapGestureRecognizer) {
         guard recognizer.state == .ended else { return }
-        if touchpadMode {
+        if cursorDriven {
             ensureCursorPoint()
             guard let point = cursorPoint else { return }
             click(button: InputMapper.Button.middle.rawValue, at: point)
@@ -711,9 +804,37 @@ final class FramebufferView: UIView {
         case .changed:
             let translation = recognizer.translation(in: self)
             recognizer.setTranslation(.zero, in: self)
-            guard let point = moveCursor(byViewDelta: translation) else { return }
+            guard let point = moveCursor(byViewDelta: translation,
+                                         scale: CGFloat(trackpadSensitivity)) else { return }
             // The mask matters: while a press-and-drag holds the left button,
             // this is a move-with-button-held, not a bare move.
+            sendPointer(button: pointerState.mask, at: point)
+
+        default:
+            cursorRemainder = .zero
+        }
+    }
+
+    /// 滑动控视角: a one-finger drag turns the remote view.
+    ///
+    /// This is a *relative* mouse move with no button held -- the same message a
+    /// desktop mouse sends when it crosses the pad, which is what a first-person
+    /// camera in a game reads. Nothing is pressed, so dragging never leaves a
+    /// button stuck on the host if the gesture is cancelled.
+    private func handleLookPan(_ recognizer: UIPanGestureRecognizer) {
+        switch recognizer.state {
+        case .began:
+            // The cursor has to exist before the first move: it is where the
+            // taps land, and a look drag is the only way it ever gets placed
+            // besides connect time.
+            ensureCursorPoint()
+            recognizer.setTranslation(.zero, in: self)
+
+        case .changed:
+            let translation = recognizer.translation(in: self)
+            recognizer.setTranslation(.zero, in: self)
+            guard let point = moveCursor(byViewDelta: translation,
+                                         scale: CGFloat(lookSensitivity)) else { return }
             sendPointer(button: pointerState.mask, at: point)
 
         default:
@@ -766,7 +887,7 @@ final class FramebufferView: UIView {
         // redundant 6-byte message the server ignores; if bookkeeping ever
         // drifted out of sync, it is the cheap message that unsticks the remote
         // cursor. Erring toward the harmless send is the right trade.
-        let point = touchpadMode ? (cursorPoint ?? clampedLastPoint())
+        let point = cursorDriven ? (cursorPoint ?? clampedLastPoint())
                                  : clampedLastPoint()
         pointerState.reset()
         cursorRemainder = .zero
@@ -808,7 +929,7 @@ final class FramebufferView: UIView {
     /// A pad presses "here": under the cursor in trackpad mode, at the last
     /// known pixel otherwise. The pad itself is a control, not a pointer.
     private func padPoint() -> (x: Int, y: Int) {
-        if touchpadMode, let cursor = cursorPoint {
+        if cursorDriven, let cursor = cursorPoint {
             return cursor
         }
         return clampedLastPoint()

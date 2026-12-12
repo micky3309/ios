@@ -54,6 +54,17 @@ struct ShellView: View {
     @StateObject private var account = AccountModel()
     @State private var tab: ShellTab = .direct
     @State private var showLogin = false
+    /// 偏好设置面板开着时，底部 tab 仍然可见但点不动（安卓 v58 的
+    /// setTabbarBlocked：setEnabled(false) + alpha 0.35）。面板自己不管这个
+    /// 状态，两件事都在这里成对发生。
+    @State private var showPreferences = false
+    /// 安全区高度：在 shell 的坐标空间里量好再传给面板。
+    ///
+    /// 面板自己拿不到这组数——`ShellView` 的 ZStack 已经在 app 安全区内（背景
+    /// 才是 `ignoresSafeArea` 的那一层），所以面板里的 `proxy.safeAreaInsets`
+    /// 恒为 0，直接在面板里赌它会让顶部标题贴着状态栏。这里跟面板同一坐标系量，
+    /// 传进去就准了。
+    @State private var safeInsets = EdgeInsets()
 
     var body: some View {
         ZStack {
@@ -79,8 +90,24 @@ struct ShellView: View {
                     MePage(account: account,
                            settings: $settings,
                            logLines: logLines,
-                           showLogin: $showLogin)
+                           showLogin: $showLogin,
+                           onOpenPreferences: { setPreferences(true) })
                 }
+            }
+
+            if showPreferences {
+                PreferencePanel(settings: $settings,
+                                onClose: { setPreferences(false) },
+                                safeInsets: safeInsets)
+            }
+        }
+        .background {
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear { safeInsets = proxy.safeAreaInsets }
+                    .onChange(of: proxy.safeAreaInsets) { _, newValue in
+                        safeInsets = newValue
+                    }
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -88,6 +115,12 @@ struct ShellView: View {
         }
         .sheet(isPresented: $showLogin) {
             LoginSheet(account: account)
+        }
+    }
+
+    private func setPreferences(_ open: Bool) {
+        withAnimation(.easeOut(duration: 0.18)) {
+            showPreferences = open
         }
     }
 
@@ -118,6 +151,8 @@ struct ShellView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .disabled(showPreferences)
+                    .opacity(showPreferences ? 0.35 : 1)
                     .accessibilityLabel(item.title)
                     .accessibilityAddTraits(selected ? [.isSelected] : [])
                 }

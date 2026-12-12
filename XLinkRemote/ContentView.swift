@@ -1,4 +1,4 @@
-﻿//
+//
 //  ContentView.swift
 //  XLinkRemote
 //
@@ -116,6 +116,10 @@ struct ContentView: View {
             // Persist on every edit. Cheap (a plist write of four small values)
             // and means a crash never loses a hand-typed IP address.
             SettingsStore.save(newValue)
+            // 画质与帧率 is the one setting that also acts on the live session.
+            // `setQualityMode` holds the value until the host has granted the
+            // capability, so calling it while disconnected just stores it.
+            qdskConnection?.setQualityMode(newValue.qualityMode)
         }
     }
 
@@ -161,7 +165,7 @@ struct ContentView: View {
 
     /// The numbers the settings panel shows, in whichever protocol's terms.
     ///
-    /// `SettingsPanel` was written against `RFBStats`, so the direct session is
+    /// `PreferencePanel` was written against `RFBStats`, so the direct session is
     /// converted rather than teaching that panel a second shape. Latency stays
     /// zero because QDSK has no round trip to time.
     private var panelStats: RFBStats {
@@ -183,6 +187,13 @@ struct ContentView: View {
             framebufferSize: framebufferSize,
             twoFingerTapIsRightClick: settings.twoFingerTapIsRightClick,
             touchpadMode: settings.touchpadMode,
+            lookOnDrag: settings.lookOnDrag,
+            lookSensitivity: settings.lookSensitivity,
+            trackpadSensitivity: settings.trackpadSensitivity,
+            pointerScale: settings.pointerScale,
+            darkPointer: settings.darkPointer,
+            invertWheelScroll: settings.invertWheelScroll,
+            frameZoom: settings.frameZoom,
             displayScaling: settings.displayScaling,
             isSoftwareKeyboardVisible: isKeyboardVisible,
             onSoftwareKeyboardVisibilityChanged: { visible in
@@ -239,7 +250,11 @@ struct ContentView: View {
                     host: connectedHost,
                     connectedAt: connectedAt,
                     onSendClipboard: sendClipboardToHost,
-                    onDisconnect: disconnectFromPanel)
+                    onShowKeyboard: showKeyboardFromPanel,
+                    onDisconnect: disconnectFromPanel,
+                    // 面板自己不做 dismiss：会话内的设置是 `PreferencePanel`，
+                    // 「返回 / 断开」都由它转到这里来关掉 sheet。
+                    onClose: { destination = nil })
                     // Modifiers go on the sheet *content*, not on the view that
                     // presents it — on the presenter they are silently ignored.
                     // Large-only: the terminal needs the height, and a
@@ -255,9 +270,19 @@ struct ContentView: View {
     /// sheet's `onDisconnect` is stored, i.e. escaping, and an escaping closure
     /// literal would have to spell out `self.` for every `@State` it touches.
     /// A function reference has no such requirement.
-    private func disconnectFromPanel() {
+    /// Handing typing to the user from inside the 设置 sheet.
+    ///
+    /// The sheet has to go first: the keyboard belongs to the remote view under
+    /// it, and iOS will not raise a keyboard for a view that a modal is covering.
+    /// Clearing `destination` dismisses, then `isKeyboardVisible` makes
+    /// `updateUIView` call `setSoftwareKeyboardVisible(true)` on the next pass.
+    private func showKeyboardFromPanel() {
         destination = nil
-        stopConnection()
+        isKeyboardVisible = true
+    }
+
+    private func disconnectFromPanel() {
+        destination = nil        stopConnection()
     }
 
     // MARK: Connection wiring
@@ -417,7 +442,8 @@ struct ContentView: View {
 
         channel.connect(QDSKConfiguration(host: host,
                                           port: settings.port,
-                                          code: code))
+                                          code: code,
+                                          qualityMode: settings.qualityMode))
     }
 
     /// Returns the QDSK connection, creating and wiring it on first use.
@@ -577,6 +603,15 @@ private struct FramebufferRepresentable: UIViewRepresentable {
     /// 触控板模式: a finger moves a cursor instead of clicking where it lands.
     /// Read by the view on every gesture, so a change lands on the next touch.
     var touchpadMode: Bool
+    /// True when the view is cursor-driven without being a trackpad -- either
+    /// trackpad mode proper, or 滑动控视角 in touch mode.
+    var lookOnDrag: Bool
+    var lookSensitivity: Double
+    var trackpadSensitivity: Double
+    var pointerScale: Double
+    var darkPointer: Bool
+    var invertWheelScroll: Bool
+    var frameZoom: Double
     /// "适应" or "填充"; both preserve the aspect ratio.
     var displayScaling: DisplayScaling
     /// Whether the system keyboard is up. The wrapper reflects SwiftUI's value
@@ -673,6 +708,13 @@ private struct FramebufferRepresentable: UIViewRepresentable {
 
         uiView.twoFingerTapIsRightClick = twoFingerTapIsRightClick
         uiView.touchpadMode = touchpadMode
+        uiView.lookOnDrag = lookOnDrag
+        uiView.lookSensitivity = lookSensitivity
+        uiView.trackpadSensitivity = trackpadSensitivity
+        uiView.pointerScale = pointerScale
+        uiView.darkPointer = darkPointer
+        uiView.invertWheelScroll = invertWheelScroll
+        uiView.frameZoom = frameZoom
         uiView.displayScaling = displayScaling
         // Idempotent, so calling it on every body pass is safe and is what makes
         // the menu's keyboard entry work at all.

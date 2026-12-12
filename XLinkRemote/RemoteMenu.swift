@@ -286,17 +286,28 @@ struct RemotePanelHost: View {
     let host: String
     let connectedAt: Date?
     let onSendClipboard: () -> Void
+    /// Close this sheet and put the software keyboard up, so 按键 can hand the
+    /// user somewhere to type instead of only describing the keyboard.
+    let onShowKeyboard: () -> Void
     let onDisconnect: () -> Void
+    /// 收起 sheet。会话内的设置现在也是 `PreferencePanel`，它自己不做 dismiss，
+    /// 所以「断开 / 返回」都得由这里把 `destination` 清掉。
+    let onClose: () -> Void
 
     var body: some View {
         switch destination {
         case .settings:
-            SettingsPanel(stats: stats,
-                          settings: $settings,
-                          host: host,
-                          connectedAt: connectedAt,
-                          onSendClipboard: onSendClipboard,
-                          onDisconnect: onDisconnect)
+            // 与「我的」→「偏好设置」是同一个面板：同一套页、同一份存储。
+            // 差别只在 `session`（会话内才有的读数与动作）和 `style`（挂在 sheet 里）。
+            PreferencePanel(settings: $settings,
+                            onClose: onClose,
+                            session: PreferenceSession(stats: stats,
+                                                       host: host,
+                                                       connectedAt: connectedAt,
+                                                       onSendClipboard: onSendClipboard,
+                                                       onShowKeyboard: onShowKeyboard,
+                                                       onDisconnect: onDisconnect),
+                            style: .sheet)
 
         case .power:
             PowerPanel(channel: channel)

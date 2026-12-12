@@ -67,6 +67,19 @@ enum QDSK {
     /// any other version is ignored by both sides.
     static let capsVersion: UInt16 = 1
 
+    // ---- FT_VCONF --------------------------------------------------------
+
+    /// `VideoConf`: version(2) + flags(2) + mbps(4) — 8 bytes.
+    static let videoConfLength = 8
+    /// The only version either side accepts. The host drops a request whose
+    /// version differs (`HandleVideoConf`, qdesk/session.cpp).
+    static let videoConfVersion: UInt16 = 1
+    /// The clamp range `Protocol.java` applies before sending. The host clamps
+    /// again against its own ceiling, so this is a client-side sanity bound, not
+    /// the effective rate.
+    static let videoConfMinMbps = 1
+    static let videoConfMaxMbps = 200
+
     // ---- FT_CTRL --------------------------------------------------------
 
     /// `CtrlMsg`: op(2) + flags(2) + reqId(4) + result(4).
@@ -355,6 +368,12 @@ enum QDSKFrameType: UInt8 {
     case secHello = 18
     case secAccept = 19
 
+    // ---- Bitrate request ------------------------------------------------
+    // `Protocol.FT_VCONF`, client → host only. The host never answers: the rate
+    // it accepted is only visible in the next FT_STATS (`rate=` clamped, `max=`
+    // the ceiling). Gated by `kCapBitrateCtl` and dropped silently without it.
+    case videoConf = 20
+
     var displayName: String {
         switch self {
         case .hello: return "Hello"
@@ -376,6 +395,7 @@ enum QDSKFrameType: UInt8 {
         case .term: return "Term"
         case .secHello: return "SecHello"
         case .secAccept: return "SecAccept"
+        case .videoConf: return "VideoConf"
         }
     }
 
@@ -389,7 +409,7 @@ enum QDSKFrameType: UInt8 {
              .audioConfig, .audio, .secAccept, .bye:
             return true
         case .input, .clientHello, .viewport, .text, .control, .file, .term,
-             .secHello:
+             .secHello, .videoConf:
             return false
         }
     }
@@ -426,11 +446,16 @@ struct QDSKCapabilities: OptionSet, Equatable {
     static let file = QDSKCapabilities(rawValue: 0x0080)
     /// The host's pseudo-terminal.
     static let terminal = QDSKCapabilities(rawValue: 0x0100)
+    /// Gates FT_VCONF. Without this bit the host drops every bitrate request
+    /// (`HandleVideoConf`: "FT_VCONF ignored: client did not negotiate
+    /// kCapBitrateCtl") — which looks exactly like a request that changed
+    /// nothing, so the UI checks it before offering the switch.
+    static let bitrateControl = QDSKCapabilities(rawValue: 0x0200)
 
     /// Everything a host can grant.
     static let all: QDSKCapabilities = [
         .relativePointer, .extendedButtons, .unicodeText, .cursorSync,
-        .cursorImage, .audio, .control, .file, .terminal
+        .cursorImage, .audio, .control, .file, .terminal, .bitrateControl
     ]
 }
 
@@ -940,6 +965,14 @@ struct QDSKIncrementalUTF8 {
 
 // MARK: - Frame builders
 
+/// Decoded `VideoConf` body. Nothing on a receive path builds one today — the
+/// host only ever reads this frame — but the layout is written down once so a
+/// log dump or a future host echo cannot drift from the encoder below.
+struct QDSKVideoConf: Equatable {
+    let flags: UInt16
+    let mbps: UInt32
+}
+
 extension QDSK {
 
     /// Wraps `body` in a `WireHdr`.
@@ -1022,6 +1055,35 @@ extension QDSK {
         body.u16(height)
         body.u16(fit ? 0x0001 : 0)        // bit0 = FIT
         return frame(type: .viewport, body: body.data)
+    }
+
+    /// `VideoConf`: version(2) + flags(2) + mbps(4) — 8 bytes.
+    ///
+    /// Byte-for-byte the Android `Protocol.vconfReq`: version 1, flags 0 (the
+    /// host's comment is "for now"), and the rate clamped to 1 … 200 Mbps. A
+    /// rate of 0 is a legal "no preference, use your ceiling" on the wire, but
+    /// no preset here means it, so it is never sent.
+    static func videoConfFrame(mbps: Int) -> Data {
+        let clamped = min(max(mbps, videoConfMinMbps), videoConfMaxMbps)
+        var body = QDSKWriter()
+        body.u16(videoConfVersion)
+        body.u16(0)                       // flags: host requires 0
+        body.u32(UInt32(clamped))
+        return frame(type: .videoConf, body: body.data)
+    }
+
+    /// Parses the *body* of an FT_VCONF (header already stripped).
+    ///
+    /// Returns nil for a short body or an unknown version rather than guessing.
+    /// The host never sends this type, so this is the decode half of the layout
+    /// only; see `QDSKVideoConf`.
+    static func parseVideoConf(_ body: Data) -> QDSKVideoConf? {
+        var reader = QDSKReader(body)
+        guard let version = reader.u16(),
+              let flags = reader.u16(),
+              let mbps = reader.u32(),
+              version == videoConfVersion else { return nil }
+        return QDSKVideoConf(flags: flags, mbps: mbps)
     }
 
     /// Builds one `InputEvent`: kind(4) + x(4) + y(4) + a(4) + b(4).
@@ -1577,4 +1639,3 @@ struct QDSKSHA256 {
         return Data(hasher.finalize())
     }
 }
-

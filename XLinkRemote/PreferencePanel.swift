@@ -1,0 +1,806 @@
+//
+//  PreferencePanel.swift
+//  XLinkRemote
+//
+//  全应用唯一的一套设置界面，两个入口：ShellView 的「我的」→「偏好设置」，
+//  以及会话里悬浮菜单的「设置」（ContentView 的 `destination == .settings`）。
+//  安卓 v58 就是这样：两处入口、同一套页、同一份存储。
+//
+//  ============================ 两个入口, 一个面板 ==========================
+//  面板渲染什么由参数决定，不由入口决定：
+//  - `session != nil`（会话内）：多一张「会话」读数卡 + 三个动作
+//    （发剪贴板 / 调键盘 / 断开），这是只有连着的时候才有的东西；
+//  - `session == nil`（「我的」）：那几张卡整块不出现，而不是显示灰色占位，
+//    因为没有连接就没有可显示的值。
+//  合并之前用的是 SettingsPanel.swift（索引列表 → 推页），已删除；合并后
+//  两个入口的差异只剩 `style`（见 PreferencePanelStyle）与 `session`。
+//
+//  ============================ 值从哪来 ====================================
+//  面板只读写 AppSettings（与「我的」页、会话面板是同一份），所以在这里改
+//  完立刻生效：鼠标模式影响 FramebufferView 的手势分支，灵敏度影响 look 计算。
+//  配置键保持 `xlink.*` 不变——合并入口不迁移存储，两边读的是同一批 key。
+//
+//  ============================ 两种结构, 一份内容 ==========================
+//  buildPage 只有一份：宽屏（可用宽 ≥ 400pt）走 68pt 左栏，窄屏（iPhone 竖屏）
+//  走 44pt 高的顶部横条。安卓 v58 的教训是两条分支各写一份页内容，改一处就
+//  只改到一半；这里 pageContent 是唯一来源。
+//
+//  电源、编辑按键布局、终端仍然不在这里做：那是会话里另外三个面板（悬浮菜单
+//  里各有一项），不属于设置。
+//
+
+import SwiftUI
+
+// MARK: - 一级项
+
+/// 五个一级项，顺序与安卓 v58 一致（操控 / 按键 / 显示 / 设备 / 应用）：
+/// 学到一套分法的人不该再学第二套。
+///
+/// 原来声明在 SettingsPanel.swift 里；那个面板删掉后挪到这里，因为它现在是
+/// 唯一使用者。
+enum SettingsPage: String, CaseIterable, Identifiable {
+    case controls
+    case keys
+    case display
+    case device
+    case app
+
+    var id: String { return rawValue }
+
+    var title: String {
+        switch self {
+        case .controls: return "操控"
+        case .keys: return "按键"
+        case .display: return "显示"
+        case .device: return "设备"
+        case .app: return "应用"
+        }
+    }
+
+    /// 与安卓 v58 的图标语义对齐：鼠标 / 键盘 / 画面 / 读数 / 齿轮。
+    var symbol: String {
+        switch self {
+        case .controls: return "computermouse"
+        case .keys: return "keyboard"
+        case .display: return "rectangle.on.rectangle"
+        case .device: return "waveform.path.ecg"
+        case .app: return "gearshape"
+        }
+    }
+}
+
+// MARK: - 会话内的那部分
+
+/// 会话内才拿得到的东西：读数 + 三个动作。
+///
+/// 从「我的」进来时是 nil，面板就不渲染那几张卡。用参数注入而不是去读全局
+/// 单例，是因为「这里为什么会有/没有读数」应该在入口处一眼可见。
+struct PreferenceSession {
+    var stats: RFBStats
+    var host: String
+    var connectedAt: Date?
+    var onSendClipboard: () -> Void
+    var onShowKeyboard: () -> Void
+    var onDisconnect: () -> Void
+}
+
+/// 同一套页，两种挂载方式。
+enum PreferencePanelStyle {
+    /// 盖在 ShellView 上（「我的」入口）：自己画遮罩、四边留 12、底部 tab 变暗。
+    case overlay
+    /// 作为会话内 sheet 的内容（悬浮菜单的「设置」）：遮罩与圆角交给系统 sheet。
+    case sheet
+}
+
+struct PreferencePanel: View {
+
+    @Binding var settings: AppSettings
+    /// 面板自己不做 dismiss：它挂在父层容器里，由父层决定什么时候收起
+    /// （父层同时负责把底部 tab 恢复可点，两者必须成对发生）。
+    let onClose: () -> Void
+    /// 会话内入口才有；「我的」入口传 nil。
+    var session: PreferenceSession? = nil
+    var style: PreferencePanelStyle = .overlay
+    /// 安全区高度由父层量好传进来，面板不读 `proxy.safeAreaInsets`。
+    ///
+    /// 为什么不在面板里读：面板的坐标空间可能已经被父层让出过安全区，那时
+    /// `proxy.safeAreaInsets` 恒为 0，读出来的 0 既可能是「不需要留」也可能是
+    /// 「已经留过了」，面板分不清，只能赌。父层在自己的层级上量、把结果传下来，
+    /// 这个问题就不存在（ShellView 里那段注释给了具体做法）。
+    var safeInsets: EdgeInsets = EdgeInsets()
+
+    @State private var page: SettingsPage = .controls
+    /// 断开连接不可逆（会话直接没了，要重新输地址和口令），所以走一次确认。
+    @State private var confirmDisconnect = false
+
+    /// 尺寸口径与安卓一致（dp 在 iOS 上按 pt 用）：面板最大 520、四边留 12；
+    /// 可用宽 < 400 时顶部横条，否则左栏。
+    private enum Metrics {
+        static let maxWidth: CGFloat = 520
+        static let margin: CGFloat = 12
+        static let narrowMax: CGFloat = 400
+        static let railWidth: CGFloat = 68
+        static let stripHeight: CGFloat = 44
+        static let headerHeight: CGFloat = 44
+        static let rowInset: CGFloat = 14
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            let available = max(proxy.size.width - Metrics.margin * 2, 0)
+            let width = min(Metrics.maxWidth, available)
+            let narrow = available < Metrics.narrowMax
+
+            ZStack(alignment: style == .sheet ? .center : .trailing) {
+                if style == .overlay {
+                    scrim
+                }
+
+                panel(width: width, narrow: narrow)
+                    .frame(width: width)
+                    .frame(maxHeight: .infinity)
+                    .padding(.trailing, style == .sheet ? 0 : Metrics.margin)
+                    // 面板要贴住页面区（刘海/底部手势条之外），否则 12pt 的外边距
+                    // 会从物理屏幕边算起，面板顶部被挖孔咬掉一块。安全区高度是
+                    // 父层量的（见 safeInsets 的注释），面板只负责把它加上去。
+                    .padding(.top, Metrics.margin + safeInsets.top)
+                    .padding(.bottom, Metrics.margin + safeInsets.bottom)
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+            }
+        }
+        .onAppear { page = .controls }
+        .accessibilityAddTraits(.isModal)
+        .confirmationDialog("断开当前连接？", isPresented: $confirmDisconnect, titleVisibility: .visible) {
+            Button("断开连接", role: .destructive) { session?.onDisconnect() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("断开后要重新填地址和口令才能再连。")
+        }
+    }
+
+    // MARK: - Chrome
+
+    private var scrim: some View {
+        Color.black.opacity(0.45)
+            .ignoresSafeArea()
+            .contentShape(Rectangle())
+            .onTapGesture { onClose() }
+            .accessibilityHidden(true)
+    }
+
+    private func panel(width: CGFloat, narrow: Bool) -> some View {
+        VStack(spacing: 0) {
+            header
+            hairline
+
+            if narrow {
+                tabStrip(width: width)
+                    .frame(height: Metrics.stripHeight)
+                hairline
+                pageContent
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                HStack(spacing: 0) {
+                    rail
+                        .frame(width: Metrics.railWidth)
+                    Rectangle()
+                        .fill(XTheme.separator.opacity(0.5))
+                        .frame(width: 0.5)
+                    pageContent
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .frame(maxHeight: .infinity)
+            }
+        }
+        .background(
+            RoundedRectangle(cornerRadius: XTheme.Radius.card, style: .continuous)
+                .fill(.regularMaterial)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: XTheme.Radius.card, style: .continuous)
+                .strokeBorder(XTheme.separator.opacity(0.6), lineWidth: 0.5)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: XTheme.Radius.card, style: .continuous))
+        .shadow(color: .black.opacity(0.22), radius: 22, x: 0, y: 10)
+    }
+
+    private var hairline: some View {
+        Rectangle()
+            .fill(XTheme.separator.opacity(0.5))
+            .frame(height: 0.5)
+    }
+
+    private var header: some View {
+        HStack(spacing: XTheme.Space.s) {
+            Button(action: onClose) {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(XTheme.textPrimary)
+                    .frame(width: 28, height: 28)
+                    .background(
+                        Circle().fill(XTheme.textPrimary.opacity(0.08))
+                    )
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("返回")
+
+            Text("偏好设置")
+                .font(.system(size: 18, weight: .bold))
+                .foregroundStyle(XTheme.textPrimary)
+
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14)
+        .frame(height: Metrics.headerHeight)
+    }
+
+    // MARK: - Two structures
+
+    /// 宽屏：左栏五个一级项，等分高度（安卓 v53 的坑：竖排 icon 在上、字在下的
+    /// 项在横屏 ~250pt 可用高时会被切掉，所以这里一律横排 icon + 12pt 字）。
+    private var rail: some View {
+        VStack(spacing: 4) {
+            ForEach(SettingsPage.allCases) { item in
+                railItem(item)
+                    .frame(maxHeight: .infinity)
+            }
+        }
+        .padding(6)
+    }
+
+    private func railItem(_ item: SettingsPage) -> some View {
+        let selected = item == page
+        return Button {
+            guard !selected else { return }
+            page = item
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: item.symbol)
+                    .font(.system(size: 15, weight: .medium))
+                    .frame(width: 18)
+                    .opacity(selected ? 1 : 0.8)
+                Text(item.title)
+                    .font(.system(size: 12, weight: selected ? .bold : .regular))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(selected ? XTheme.accent.opacity(0.18) : Color.clear)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(selected ? XTheme.accent.opacity(0.4) : Color.clear,
+                                  lineWidth: 1)
+            )
+            .foregroundStyle(selected ? XTheme.accent : XTheme.textSecondary)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
+    }
+
+    /// 窄屏：顶部横条，五项各占 1/5（最窄 56pt），可横向滚动兜住大字号。
+    private func tabStrip(width: CGFloat) -> some View {
+        let itemWidth = max(56, width / CGFloat(SettingsPage.allCases.count))
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 0) {
+                ForEach(SettingsPage.allCases) { item in
+                    tabItem(item)
+                        .frame(width: itemWidth)
+                }
+            }
+            .padding(.horizontal, 8)
+        }
+    }
+
+    private func tabItem(_ item: SettingsPage) -> some View {
+        let selected = item == page
+        return Button {
+            guard !selected else { return }
+            page = item
+        } label: {
+            VStack(spacing: 2) {
+                Image(systemName: item.symbol)
+                    .font(.system(size: 17, weight: .medium))
+                    .frame(height: 20)
+                    .opacity(selected ? 1 : 0.8)
+                Text(item.title)
+                    .font(.system(size: 11, weight: selected ? .bold : .regular))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+            }
+            .padding(.vertical, 3)
+            .padding(.horizontal, 2)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(selected ? XTheme.accent.opacity(0.18) : Color.clear)
+                    .padding(.horizontal, 2)
+                    .padding(.vertical, 3)
+            )
+            .foregroundStyle(selected ? XTheme.accent : XTheme.textSecondary)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
+    }
+
+    // MARK: - Page content (唯一来源)
+
+    private var pageContent: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: XTheme.Space.s) {
+                switch page {
+                case .controls: controlsPage
+                case .keys: keysPage
+                case .display: displayPage
+                case .device: devicePage
+                case .app: appPage
+                }
+            }
+            .padding(XTheme.Space.l)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .scrollDismissesKeyboard(.interactively)
+    }
+
+    // MARK: 操控
+
+    private var controlsPage: some View {
+        VStack(spacing: XTheme.Space.s) {
+            card {
+                valueRow("鼠标模式",
+                         subtitle: "触控板 = 手指滑动移指针；触屏 = 点哪去哪",
+                         value: settings.mouseMode.title) {
+                    settings.mouseMode = settings.mouseMode == .trackpad ? .touchScreen : .trackpad
+                }
+                rowDivider
+                toggleRow("滑动控视角",
+                          subtitle: "只在触屏模式生效：单指拖动 = 转视角，轻点 = 左键",
+                          isOn: $settings.lookOnDrag)
+                rowDivider
+                sliderRow("视角灵敏度",
+                          value: valueText(settings.lookSensitivity, format: "%.1f×"),
+                          binding: $settings.lookSensitivity,
+                          range: 0.5...4.0,
+                          step: 0.1)
+                rowDivider
+                sliderRow("触控板灵敏度",
+                          value: valueText(settings.trackpadSensitivity, format: "%.1f×"),
+                          binding: $settings.trackpadSensitivity,
+                          range: 0.5...4.0,
+                          step: 0.1)
+                rowDivider
+                toggleRow("反转滚轮",
+                          subtitle: "向下滚 = 内容上移（自然滚动相反）",
+                          isOn: $settings.invertWheelScroll)
+            }
+
+            card {
+                sliderRow("指针大小",
+                          value: valueText(settings.pointerScale, format: "%.2f×"),
+                          binding: $settings.pointerScale,
+                          range: 0.5...2.0,
+                          step: 0.05)
+                rowDivider
+                toggleRow("深色指针",
+                          subtitle: "关（默认）= 跟随被控端原样；开 = 压成深色，浅色桌面上更清楚",
+                          isOn: $settings.darkPointer)
+            }
+
+            card {
+                disabledRow("虚拟摇杆", why: "iOS 没有悬浮键层，摇杆走系统手势，暂不支持")
+                rowDivider
+                disabledRow("游戏模式", why: "需要会话内的渲染管线开关，iOS 端暂不支持")
+            }
+        }
+    }
+
+    // MARK: 按键
+
+    private var keysPage: some View {
+        VStack(spacing: XTheme.Space.s) {
+            card {
+                toggleRow("两指轻点 = 右键",
+                          subtitle: "触屏模式下两指轻点发送右键事件",
+                          isOn: $settings.twoFingerTapIsRightClick)
+            }
+
+            card {
+                disabledRow("编辑按键布局", why: "iOS 用系统键盘面板（会话内悬浮键条），没有可拖动的键层")
+                rowDivider
+                noteRow("连上后，会话里的键条上有 Ctrl / Alt / Esc / Tab 等常用键。")
+            }
+        }
+    }
+
+    // MARK: 显示
+
+    private var displayPage: some View {
+        VStack(spacing: XTheme.Space.s) {
+            card {
+                HStack(spacing: XTheme.Space.s) {
+                    Text("画面缩放")
+                        .font(.system(size: 15))
+                        .foregroundStyle(XTheme.textPrimary)
+                    Spacer(minLength: XTheme.Space.s)
+                    Picker("画面缩放", selection: $settings.displayScaling) {
+                        ForEach(DisplayScaling.allCases, id: \.self) { item in
+                            Text(item.title).tag(item)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 160)
+                }
+                .padding(.horizontal, Metrics.rowInset)
+                .padding(.vertical, 10)
+                .frame(minHeight: 44)
+
+                rowDivider
+
+                sliderRow("画面缩放系数",
+                          value: valueText(settings.frameZoom, format: "%.2f×"),
+                          binding: $settings.frameZoom,
+                          range: 0.5...1.5,
+                          step: 0.05)
+
+                rowDivider
+
+                HStack(spacing: XTheme.Space.s) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("画质")
+                            .font(.system(size: 15))
+                            .foregroundStyle(XTheme.textPrimary)
+                        Text("画质优先吃带宽，帧率优先压码率")
+                            .font(.system(size: 12))
+                            .foregroundStyle(XTheme.textSecondary)
+                    }
+                    Spacer(minLength: XTheme.Space.s)
+                    Picker("画质", selection: $settings.qualityMode) {
+                        ForEach(QualityMode.allCases, id: \.self) { item in
+                            Text(item.title).tag(item)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .tint(XTheme.accent)
+                }
+                .padding(.horizontal, Metrics.rowInset)
+                .padding(.vertical, 10)
+                .frame(minHeight: 44)
+            }
+
+            card {
+                statRow("分辨率", value: "跟随被控端")
+                rowDivider
+                statRow("指针外观", value: "见「操控」页")
+                rowDivider
+                noteRow("电源、文件传输、终端在会话里的悬浮菜单打开，设置面板不管这些。")
+            }
+        }
+    }
+
+    // MARK: 设备
+
+    private var devicePage: some View {
+        VStack(spacing: XTheme.Space.s) {
+            if let session = session {
+                card {
+                    statRow("服务器", value: session.host.isEmpty ? "—" : session.host)
+                    rowDivider
+                    statRow("已连接", value: uptimeText(session.connectedAt))
+                    rowDivider
+                    statRow("网络延迟", value: latencyText(session.stats))
+                    rowDivider
+                    statRow("帧率", value: fpsText(session.stats))
+                    rowDivider
+                    statRow("带宽占用", value: bandwidthText(session.stats))
+                    rowDivider
+                    statRow("编码方式", value: session.stats.encodingLabel)
+                    rowDivider
+                    statRow("已收帧数", value: "\(session.stats.framesReceived) 帧")
+                    rowDivider
+                    statRow("收到流量", value: byteString(session.stats.bytesReceived))
+                    rowDivider
+                    statRow("桌面分辨率", value: resolutionText(session.stats))
+                }
+            }
+
+            card {
+                statRow("默认协议", value: settings.remoteProtocol.title)
+                rowDivider
+                statRow("上次连接",
+                        value: settings.host.isEmpty
+                            ? "还没连过"
+                            : "\(settings.host):\(String(settings.port))")
+                rowDivider
+                statRow("记住口令", value: settings.rememberPassword ? "开" : "关")
+                rowDivider
+                statRow("版本", value: appVersion)
+            }
+
+            if session == nil {
+                card {
+                    noteRow("帧率、带宽、延迟这些读数连着的时候才有；"
+                            + "从这里进来时没有会话，所以不显示猜的数字。")
+                }
+            }
+        }
+    }
+
+    // MARK: 应用
+
+    private var appPage: some View {
+        VStack(spacing: XTheme.Space.s) {
+            card {
+                toggleRow("同步剪贴板",
+                          subtitle: "连上后双向同步文本剪贴板",
+                          isOn: $settings.syncClipboardFromHost)
+                rowDivider
+                toggleRow("记住口令（存入钥匙串）",
+                          isOn: $settings.rememberPassword)
+            }
+
+            if let session = session {
+                card {
+                    actionRow("发送本机剪贴板到远端", symbol: "doc.on.clipboard") {
+                        session.onSendClipboard()
+                    }
+                    rowDivider
+                    actionRow("调出系统键盘", symbol: "keyboard") {
+                        session.onShowKeyboard()
+                    }
+                    rowDivider
+                    actionRow("断开连接", symbol: "rectangle.badge.xmark", destructive: true) {
+                        confirmDisconnect = true
+                    }
+                }
+            }
+
+            card {
+                statRow("XLink 远程", value: appVersion)
+                rowDivider
+                noteRow("iOS 客户端：VNC 兼容模式与直连（QDSK）共用同一个界面。")
+            }
+        }
+    }
+
+    // MARK: - 会话读数（格式）
+
+    /// 延迟是一次「请求画面 → 收到画面」的往返；0 表示这一秒还没有完成的往返，
+    /// 与「0 毫秒」是两件事，所以显示破折号而不是数字。
+    private func latencyText(_ stats: RFBStats) -> String {
+        guard stats.latencyMs > 0 else { return "—" }
+        return String(format: "%.1f ms", stats.latencyMs)
+    }
+
+    private func fpsText(_ stats: RFBStats) -> String {
+        guard stats.framesPerSecond > 0 else { return "—" }
+        return String(format: "%.1f fps", stats.framesPerSecond)
+    }
+
+    /// 过了 1000 kbps 换成 Mbps：同样的量，「2.40 Mbps」比「2400 kbps」好判断。
+    private func bandwidthText(_ stats: RFBStats) -> String {
+        guard stats.kilobitsPerSecond > 0 else { return "—" }
+        if stats.kilobitsPerSecond < 1000.0 {
+            return String(format: "%.0f kbps", stats.kilobitsPerSecond)
+        }
+        return String(format: "%.2f Mbps", stats.kilobitsPerSecond / 1000.0)
+    }
+
+    private func resolutionText(_ stats: RFBStats) -> String {
+        guard stats.framebufferWidth > 0, stats.framebufferHeight > 0 else { return "—" }
+        return "\(stats.framebufferWidth) × \(stats.framebufferHeight)"
+    }
+
+    /// 手写而不是 `ByteCountFormatter`：没有本地化惊喜，三段分支一眼能看懂。
+    private func byteString(_ bytes: Int) -> String {
+        guard bytes > 0 else { return "—" }
+        if bytes < 1024 { return "\(bytes) B" }
+        let kilobytes = Double(bytes) / 1024.0
+        if kilobytes < 1024.0 { return String(format: "%.1f KB", kilobytes) }
+        let megabytes = kilobytes / 1024.0
+        if megabytes < 1024.0 { return String(format: "%.2f MB", megabytes) }
+        return String(format: "%.2f GB", megabytes / 1024.0)
+    }
+
+    /// 会话时长，在 body 求值时算一次。没有计时器：面板是临时界面，
+    /// 每秒都在收 stats 回调，本来就会重绘。
+    private func uptimeText(_ startedAt: Date?) -> String {
+        guard let start = startedAt else { return "—" }
+        let seconds = Int(max(0, Date().timeIntervalSince(start)))
+        if seconds < 60 { return "\(seconds) 秒" }
+        let minutes = seconds / 60
+        if minutes < 60 { return "\(minutes) 分 \(seconds % 60) 秒" }
+        let hours = minutes / 60
+        return "\(hours) 小时 \(minutes % 60) 分"
+    }
+
+    // MARK: - Rows
+
+    /// 只有会话内才出现的「做一件事」的行（发剪贴板 / 调键盘 / 断开）。
+    /// 与 `valueRow` 的区别：整行是一个动作，右侧没有值也没有箭头。
+    private func actionRow(_ title: String,
+                           symbol: String,
+                           destructive: Bool = false,
+                           action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: XTheme.Space.s) {
+                Image(systemName: symbol)
+                    .font(.system(size: 14, weight: .medium))
+                    .frame(width: 20)
+                Text(title)
+                    .font(.system(size: 15))
+                Spacer(minLength: XTheme.Space.s)
+            }
+            .foregroundStyle(destructive ? Color.red : XTheme.textPrimary)
+            .padding(.horizontal, Metrics.rowInset)
+            .padding(.vertical, 10)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func card<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            content()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: XTheme.Radius.control, style: .continuous)
+                .fill(XTheme.surface)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: XTheme.Radius.control, style: .continuous)
+                .strokeBorder(XTheme.separator.opacity(0.45), lineWidth: 0.5)
+        )
+    }
+
+    private var rowDivider: some View {
+        Rectangle()
+            .fill(XTheme.separator.opacity(0.35))
+            .frame(height: 0.5)
+            .padding(.leading, Metrics.rowInset)
+    }
+
+    /// 标题（+ 可选副标题）左、值右，整行可点。安卓 v58 的 valueRow：
+    /// 值用等宽字，右边再跟一个 › 表示「点一下会变」。
+    private func valueRow(_ title: String,
+                          subtitle: String? = nil,
+                          value: String,
+                          action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: XTheme.Space.s) {
+                titleBlock(title, subtitle: subtitle)
+                Spacer(minLength: XTheme.Space.s)
+                Text(value)
+                    .font(.system(size: 13, weight: .medium, design: .monospaced))
+                    .foregroundStyle(XTheme.accent)
+                    .lineLimit(1)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(XTheme.textTertiary)
+            }
+            .padding(.horizontal, Metrics.rowInset)
+            .padding(.vertical, 10)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func toggleRow(_ title: String,
+                           subtitle: String? = nil,
+                           isOn: Binding<Bool>) -> some View {
+        Toggle(isOn: isOn) {
+            titleBlock(title, subtitle: subtitle)
+        }
+        .tint(XTheme.accent)
+        .padding(.horizontal, Metrics.rowInset)
+        .padding(.vertical, 10)
+        .frame(minHeight: 44)
+    }
+
+    /// 拖动过程中就写 AppSettings（与「我的」页其它滑杆一致）。安卓那边等到松手
+    /// 才提交，是因为要点一次远端 RPC；iOS 这里是本地值，没有往返可省。
+    private func sliderRow(_ title: String,
+                           value: String,
+                           binding: Binding<Double>,
+                           range: ClosedRange<Double>,
+                           step: Double) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: XTheme.Space.s) {
+                Text(title)
+                    .font(.system(size: 15))
+                    .foregroundStyle(XTheme.textPrimary)
+                Spacer(minLength: XTheme.Space.s)
+                Text(value)
+                    .font(.system(size: 13, design: .monospaced))
+                    .foregroundStyle(XTheme.textSecondary)
+            }
+            Slider(value: binding, in: range, step: step) {
+                Text(title)
+            }
+            .tint(XTheme.accent)
+        }
+        .padding(.horizontal, Metrics.rowInset)
+        .padding(.vertical, 10)
+        .frame(minHeight: 60)
+    }
+
+    private func disabledRow(_ title: String, why: String) -> some View {
+        HStack(spacing: XTheme.Space.s) {
+            titleBlock(title, subtitle: why)
+            Spacer(minLength: XTheme.Space.s)
+            Text("暂不支持")
+                .font(.system(size: 13, design: .monospaced))
+                .foregroundStyle(XTheme.textTertiary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, Metrics.rowInset)
+        .padding(.vertical, 10)
+        .frame(minHeight: 44)
+        .opacity(0.6)
+    }
+
+    private func statRow(_ label: String, value: String) -> some View {
+        HStack(spacing: XTheme.Space.s) {
+            Text(label)
+                .font(.system(size: 15))
+                .foregroundStyle(XTheme.textPrimary)
+            Spacer(minLength: XTheme.Space.s)
+            Text(value)
+                .font(.system(size: 13, design: .monospaced))
+                .foregroundStyle(XTheme.textTertiary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .padding(.horizontal, Metrics.rowInset)
+        .padding(.vertical, 10)
+        .frame(minHeight: 44)
+    }
+
+    private func noteRow(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 12))
+            .foregroundStyle(XTheme.textTertiary)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, Metrics.rowInset)
+            .padding(.vertical, 10)
+    }
+
+    private func titleBlock(_ title: String, subtitle: String?) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.system(size: 15))
+                .foregroundStyle(XTheme.textPrimary)
+            if let subtitle {
+                Text(subtitle)
+                    .font(.system(size: 12))
+                    .foregroundStyle(XTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .multilineTextAlignment(.leading)
+            }
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func valueText(_ value: Double, format: String) -> String {
+        String(format: format, value)
+    }
+
+    private var appVersion: String {
+        let info = Bundle.main.infoDictionary
+        let short = info?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = info?["CFBundleVersion"] as? String ?? "?"
+        return "\(short) (\(build))"
+    }
+}

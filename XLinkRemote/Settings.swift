@@ -95,6 +95,79 @@ enum DisplayScaling: String, CaseIterable, Identifiable {
     }
 }
 
+/// How a finger on the remote picture drives the pointer.
+///
+/// This is the Android client's 「鼠标模式」 value row (触控板 / 触屏) turned
+/// into a type. Two behaviours, not four: the gestures on top of them (two
+/// fingers = wheel, two-finger tap = right click) are the same either way.
+enum MouseMode: String, CaseIterable, Identifiable {
+    /// A finger slides the cursor; a tap clicks wherever it was left.
+    case trackpad
+    /// A finger clicks and drags exactly where it lands (absolute touch).
+    case touchScreen
+
+    var id: String { return rawValue }
+
+    var title: String {
+        switch self {
+        case .trackpad: return "触控板"
+        case .touchScreen: return "触屏"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .trackpad:
+            return "手指滑动只移动光标，轻点才单击；长按后拖动 = 按住左键拖动。"
+        case .touchScreen:
+            return "手指点哪儿就单击哪儿，拖动即按住拖动。"
+        }
+    }
+}
+
+/// The Android client's 「画质与帧率」 row, as a type.
+///
+/// Both modes are bitrate-only, and that is not a shortcut: the host cannot
+/// change the H.264 quality knob or the frame rate on a live session
+/// (`NeedsCaptureRestart` includes `fps`, the encoder exposes no MinQP), so the
+/// only field an FT_VCONF carries is the average bitrate. The two values are the
+/// ones the Android client sends (`QualityMode.java`), so choosing the same row
+/// on either client asks the host for the same number.
+enum QualityMode: String, CaseIterable, Identifiable {
+    /// `VCONF_MAX_MBPS`: spend the bandwidth, keep the detail.
+    case quality
+    /// The host's lowest preset (`kRates[2]`): fewer bits so frames keep up.
+    case frame
+
+    var id: String { return rawValue }
+
+    var title: String {
+        switch self {
+        case .quality: return "画质优先"
+        case .frame: return "帧率优先"
+        }
+    }
+
+    /// The `mbps` field of FT_VCONF. Matches `Protocol.VCONF_MIN_MBPS` …
+    /// `VCONF_MAX_MBPS` (1 … 200); the host clamps anything outside its own
+    /// ceiling anyway, and reports the rate it actually granted in FT_STATS.
+    var mbps: Int {
+        switch self {
+        case .quality: return 200
+        case .frame: return 8
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .quality:
+            return "把平均码率顶到协议上限（200 Mbps），画面细节更多，占用带宽也更高。"
+        case .frame:
+            return "把平均码率压到 8 Mbps，画面变化大时更跟得上，细节会明显变少。"
+        }
+    }
+}
+
 /// Connection settings shared between the UI and the connection object.
 ///
 /// `Equatable` is not decoration: `ContentView` persists on
@@ -122,13 +195,39 @@ struct AppSettings: Equatable {
     /// broken picture, while black bars read as "a wider desktop than this
     /// screen", which is exactly what is happening.
     var displayScaling: DisplayScaling
-    /// True when a finger moves a cursor instead of clicking where it lands.
+    /// How a finger drives the pointer. See `MouseMode`: this is the one switch
+    /// the Android client exposes as 「鼠标模式 · 触控板/触屏」.
     ///
-    /// The same switch the Android client has (触控板模式, SharedPreferences
-    /// `hud_touchpad`, default off): off = absolute touch, on = trackpad. It
-    /// lives with the other preferences rather than in the connection because it
-    /// belongs to the person, not to the session, and must outlive a reconnect.
-    var touchpadMode: Bool
+    /// It lives with the other preferences rather than in the connection because
+    /// it belongs to the person, not to the session, and must outlive a reconnect.
+    var mouseMode: MouseMode
+    /// Let a one-finger drag turn the camera instead of dragging at the touch
+    /// point. Only meaningful in `touchScreen` mode.
+    var lookOnDrag: Bool
+    /// Multiplier applied to finger travel while `lookOnDrag` is turning a view.
+    /// Games differ wildly in sensitivity, so this has to be adjustable.
+    var lookSensitivity: Double
+    /// Multiplier applied to finger travel in `trackpad` mode.
+    var trackpadSensitivity: Double
+    /// Size of the locally drawn cursor arrow, as a multiplier of 1.0 (24 pt).
+    var pointerScale: Double
+    /// Draw the overlay cursor in dark colours, for bright desktops.
+    var darkPointer: Bool
+    /// Flip the sign of the two-finger scroll wheel.
+    var invertWheelScroll: Bool
+    /// Magnification applied on top of the fit/fill scale, 0.5 … 1.5.
+    var frameZoom: Double
+    /// Which end of the 画质/帧率 trade-off to ask the host for. Persisted like
+    /// every other preference because it belongs to the person, not the session:
+    /// reconnecting re-sends it, which is the whole point of remembering it.
+    var qualityMode: QualityMode
+
+    /// Bridge for call sites that only care whether the pointer is
+    /// cursor-driven. Kept because `MouseMode` is the only stored form: a second
+    /// stored boolean would be able to disagree with it.
+    var touchpadMode: Bool {
+        return mouseMode == .trackpad
+    }
 
     static let defaultHost = ""
     static let defaultPort: UInt16 = 47891
@@ -142,7 +241,15 @@ struct AppSettings: Equatable {
                            twoFingerTapIsRightClick: true,
                            syncClipboardFromHost: true,
                            displayScaling: .fit,
-                           touchpadMode: false)
+                           mouseMode: .touchScreen,
+                           lookOnDrag: false,
+                           lookSensitivity: 1.0,
+                           trackpadSensitivity: 1.0,
+                           pointerScale: 1.0,
+                           darkPointer: false,
+                           invertWheelScroll: false,
+                           frameZoom: 1.0,
+                           qualityMode: .quality)
     }
 }
 
@@ -161,9 +268,22 @@ enum SettingsStore {
     private static let syncClipboardKey = "xlink.syncClipboardFromHost"
     private static let protocolKey = "xlink.remoteProtocol"
     private static let displayScalingKey = "xlink.displayScaling"
-    /// Deliberately the SAME key name the Android client uses for the same
-    /// switch, so the two clients name one concept one way.
-    private static let touchpadModeKey = "hud_touchpad"
+    /// The pointer behaviour. Written as the enum's raw value; the OLD boolean
+    /// key the Android client shares (`hud_touchpad`) is still read as a
+    /// migration source so an install that had 触控板模式 on does not silently
+    /// go back to absolute touch.
+    private static let mouseModeKey = "xlink.mouseMode"
+    private static let legacyTouchpadKey = "hud_touchpad"
+    private static let lookOnDragKey = "xlink.lookOnDrag"
+    private static let lookSensitivityKey = "xlink.lookSensitivity"
+    private static let trackpadSensitivityKey = "xlink.trackpadSensitivity"
+    private static let pointerScaleKey = "xlink.pointerScale"
+    private static let darkPointerKey = "xlink.darkPointer"
+    private static let invertWheelKey = "xlink.invertWheelScroll"
+    private static let frameZoomKey = "xlink.frameZoom"
+    /// The 画质/帧率 preset, as the enum's raw value. Absent means "never chosen",
+    /// and the default is 画质优先 — the same default as the Android client.
+    private static let qualityModeKey = "xlink.qualityMode"
 
     // Keychain coordinates for the optional saved password.
     private static let keychainService = "com.example.xlinkremote.password"
@@ -210,14 +330,50 @@ enum SettingsStore {
            let chosen = DisplayScaling(rawValue: raw) {
             settings.displayScaling = chosen
         }
-        // `false` (absolute touch) is the default, which is exactly what
-        // `bool(forKey:)` reports for an absent key, so no marker trick is
-        // needed here; the object check is kept so "never set" and "set to off"
-        // stay distinguishable if the default ever changes.
-        if defaults.object(forKey: touchpadModeKey) != nil {
-            settings.touchpadMode = defaults.bool(forKey: touchpadModeKey)
+        // `touchScreen` (absolute) is the default, so an absent key needs no
+        // marker trick. Migration order matters: the new key wins, and the old
+        // shared `hud_touchpad` boolean is only consulted when it is absent.
+        if let raw = defaults.string(forKey: mouseModeKey),
+           let chosen = MouseMode(rawValue: raw) {
+            settings.mouseMode = chosen
+        } else if defaults.object(forKey: legacyTouchpadKey) != nil {
+            settings.mouseMode = defaults.bool(forKey: legacyTouchpadKey) ? .trackpad : .touchScreen
+        }
+        if defaults.object(forKey: lookOnDragKey) != nil {
+            settings.lookOnDrag = defaults.bool(forKey: lookOnDragKey)
+        }
+        if let value = defaults.object(forKey: lookSensitivityKey) as? Double {
+            settings.lookSensitivity = clamp(value, lower: 0.5, upper: 4.0)
+        }
+        if let value = defaults.object(forKey: trackpadSensitivityKey) as? Double {
+            settings.trackpadSensitivity = clamp(value, lower: 0.5, upper: 4.0)
+        }
+        if let value = defaults.object(forKey: pointerScaleKey) as? Double {
+            settings.pointerScale = clamp(value, lower: 0.5, upper: 2.0)
+        }
+        if defaults.object(forKey: darkPointerKey) != nil {
+            settings.darkPointer = defaults.bool(forKey: darkPointerKey)
+        }
+        if defaults.object(forKey: invertWheelKey) != nil {
+            settings.invertWheelScroll = defaults.bool(forKey: invertWheelKey)
+        }
+        if let value = defaults.object(forKey: frameZoomKey) as? Double {
+            settings.frameZoom = clamp(value, lower: 0.5, upper: 1.5)
+        }
+        // `quality` is the default, so an absent key needs no marker trick: a
+        // fresh install showing 画质优先 is exactly what the default is for.
+        if let raw = defaults.string(forKey: qualityModeKey),
+           let chosen = QualityMode(rawValue: raw) {
+            settings.qualityMode = chosen
         }
         return settings
+    }
+
+    /// Keep a stored slider value inside the range the UI offers. A value written
+    /// by an older build that had a wider range must not make the slider itself
+    /// render nonsense.
+    private static func clamp(_ value: Double, lower: Double, upper: Double) -> Double {
+        return min(max(value, lower), upper)
     }
 
     static func save(_ settings: AppSettings) {
@@ -229,7 +385,19 @@ enum SettingsStore {
         defaults.set(settings.syncClipboardFromHost, forKey: syncClipboardKey)
         defaults.set(settings.remoteProtocol.rawValue, forKey: protocolKey)
         defaults.set(settings.displayScaling.rawValue, forKey: displayScalingKey)
-        defaults.set(settings.touchpadMode, forKey: touchpadModeKey)
+        defaults.set(settings.mouseMode.rawValue, forKey: mouseModeKey)
+        // Kept in sync with the old shared key so a downgrade to a build that
+        // still reads `hud_touchpad` lands on the same behaviour instead of
+        // silently reverting to absolute touch.
+        defaults.set(settings.mouseMode == .trackpad, forKey: legacyTouchpadKey)
+        defaults.set(settings.lookOnDrag, forKey: lookOnDragKey)
+        defaults.set(settings.lookSensitivity, forKey: lookSensitivityKey)
+        defaults.set(settings.trackpadSensitivity, forKey: trackpadSensitivityKey)
+        defaults.set(settings.pointerScale, forKey: pointerScaleKey)
+        defaults.set(settings.darkPointer, forKey: darkPointerKey)
+        defaults.set(settings.invertWheelScroll, forKey: invertWheelKey)
+        defaults.set(settings.frameZoom, forKey: frameZoomKey)
+        defaults.set(settings.qualityMode.rawValue, forKey: qualityModeKey)
 
         if settings.rememberPassword {
             savePassword(settings.password)

@@ -10,6 +10,9 @@ struct MePage: View {
     @Binding var settings: AppSettings
     let logLines: [String]
     @Binding var showLogin: Bool
+    /// 打开「偏好设置」覆盖面板。面板挂在 ShellView 上（不在这一页里），因为
+    /// 面板要盖住整个页面区、同时把底部 tab 变暗禁用，那两件事都发生在父层。
+    let onOpenPreferences: () -> Void
 
     @State private var banner: String?
     @State private var showSignOutConfirm = false
@@ -161,33 +164,7 @@ struct MePage: View {
         XCard {
             XSectionLabel(text: "连接偏好")
 
-            toggleRow("记住口令（存入钥匙串）", isOn: $settings.rememberPassword)
-
-            Divider().overlay(XTheme.separator.opacity(0.5))
-
-            toggleRow("同步剪贴板", isOn: $settings.syncClipboardFromHost)
-
-            Divider().overlay(XTheme.separator.opacity(0.5))
-
-            toggleRow("两指轻点 = 右键", isOn: $settings.twoFingerTapIsRightClick)
-
-            Divider().overlay(XTheme.separator.opacity(0.5))
-
-            toggleRow("触控板模式", isOn: $settings.touchpadMode)
-
-            Divider().overlay(XTheme.separator.opacity(0.5))
-
-            HStack {
-                Text("画面缩放")
-                    .font(XTheme.Font_.body)
-                Spacer(minLength: XTheme.Space.s)
-                Picker("画面缩放", selection: $settings.displayScaling) {
-                    Text("适应").tag(DisplayScaling.fit)
-                    Text("填充").tag(DisplayScaling.fill)
-                }
-                .pickerStyle(.segmented)
-                .frame(maxWidth: 160)
-            }
+            preferencesEntry
 
             Divider().overlay(XTheme.separator.opacity(0.5))
 
@@ -206,13 +183,43 @@ struct MePage: View {
         }
     }
 
-    private func toggleRow(_ title: String, isOn: Binding<Bool>) -> some View {
-        Toggle(isOn: isOn) {
-            Text(title)
-                .font(XTheme.Font_.body)
+    /// 其余偏好（鼠标模式、灵敏度、指针、缩放、画质、剪贴板…）都搬进了面板：
+    /// 同一个开关出现在两处，早晚有一处忘了改。这一页只留「偏好设置」入口和
+    /// 与连接本身绑定的默认协议。
+    private var preferencesEntry: some View {
+        Button {
+            onOpenPreferences()
+        } label: {
+            HStack(spacing: XTheme.Space.m) {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(XTheme.accent)
+                    .frame(width: 26, height: 26)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(XTheme.accent.opacity(0.12))
+                    )
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("偏好设置")
+                        .font(XTheme.Font_.body)
+                        .foregroundStyle(XTheme.textPrimary)
+                    Text("操控 · 按键 · 显示 · 设备 · 应用")
+                        .font(XTheme.Font_.caption)
+                        .foregroundStyle(XTheme.textSecondary)
+                }
+
+                Spacer(minLength: XTheme.Space.s)
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(XTheme.textTertiary)
+            }
+            .frame(minHeight: 52)
+            .contentShape(Rectangle())
         }
-        .tint(XTheme.accent)
-        .frame(minHeight: 36)
+        .buttonStyle(.plain)
+        .accessibilityHint("打开操控、按键、显示、设备和应用五个分页")
     }
 
     // MARK: Diagnostics

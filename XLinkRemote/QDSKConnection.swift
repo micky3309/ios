@@ -127,6 +127,11 @@ struct QDSKConfiguration {
     let port: UInt16
     /// The session connection code the host is showing.
     let code: UInt32
+    /// The 画质/帧率 preset to request once the host has granted FT_VCONF.
+    /// Carried here rather than pushed afterwards so the first request goes out
+    /// in the same window as the handshake, without a "change it back and forth
+    /// once to make it stick" step.
+    var qualityMode: QualityMode = .quality
 }
 
 // MARK: - Connection
@@ -166,6 +171,11 @@ final class QDSKConnection: QDSKChannel {
     /// and the touch handlers do), while it is written on `stateQueue`.
     private var authenticated = false
     private var requestCounter: UInt32 = 1
+    /// The bitrate preset waiting for the two things an FT_VCONF needs: an
+    /// authenticated session and a granted `bitrateControl` capability. They are
+    /// learned in that order, so a preset chosen before either lands is kept
+    /// here rather than dropped. Cleared on send; written only on `stateQueue`.
+    private var pendingQualityMode: QualityMode?
 
     // MARK: Media
 
@@ -310,6 +320,41 @@ final class QDSKConnection: QDSKChannel {
         return value
     }
 
+    // MARK: Bitrate
+
+    /// Asks the host for a 画质/帧率 preset.
+    ///
+    /// Safe to call at any time: before the grant it only records the choice,
+    /// and `sendPendingQualityMode` picks it up when the session becomes able to
+    /// carry it. There is no reply to wait for — the rate the host accepted is
+    /// only visible in the next FT_STATS — so this returns nothing rather than a
+    /// result a caller could mistake for confirmation.
+    func setQualityMode(_ mode: QualityMode) {
+        stateQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.pendingQualityMode = mode
+            self.sendPendingQualityMode()
+        }
+    }
+
+    /// Sends the held preset if (and only if) the host would accept it.
+    ///
+    /// Both gates mirror the host, which ignores an FT_VCONF that arrives before
+    /// authentication or without `kCapBitrateCtl`. Sending anyway would produce
+    /// the same silence, so the client waits for the condition instead of
+    /// spending a frame the user would read as "it worked".
+    private func sendPendingQualityMode() {
+        guard let mode = pendingQualityMode else { return }
+        guard isAuthenticated, capabilityState.grants(.bitrateControl) else { return }
+        pendingQualityMode = nil
+        let frame = QDSK.videoConfFrame(mbps: mode.mbps)
+        if write(frame) {
+            log("FT_VCONF 已发送：\(mode.title)（\(mode.mbps) Mbps）")
+        } else {
+            log("FT_VCONF 未发送：连接已断开")
+        }
+    }
+
     // MARK: Lifecycle
 
     func connect(_ configuration: QDSKConfiguration) {
@@ -326,6 +371,10 @@ final class QDSKConnection: QDSKChannel {
             // viewport of the new connection has to go out even when it matches
             // the size the previous session ended on.
             self.sentViewports.removeAll()
+            // A reconnect gets a fresh host encoder that starts at the host's own
+            // preset: re-ask, or the session would quietly come back at a
+            // different rate than the one on the settings page.
+            self.pendingQualityMode = configuration.qualityMode
             // A reconnect must not inherit the previous session's held-button
             // state: it is diffed against the next mask, so a stale non-zero
             // value would fabricate a press — or worse, suppress a real one.
@@ -496,7 +545,10 @@ final class QDSKConnection: QDSKChannel {
     /// pointer is for a trackpad-style client; this is not one.
     static let requestedCapabilities: QDSKCapabilities = [
         .extendedButtons, .unicodeText, .cursorSync, .cursorImage,
-        .audio, .control, .file, .terminal
+        // `bitrateControl` is requested but never assumed: the host drops an
+        // FT_VCONF sent without it, and the settings page reads the grant before
+        // it offers the switch.
+        .audio, .control, .file, .terminal, .bitrateControl
     ]
 
     /// Sends caps once, and only once the host has acknowledged the hello.
@@ -647,6 +699,9 @@ final class QDSKConnection: QDSKChannel {
             setCapabilityState(capabilityState)   // re-evaluate now that we are up
             report(state: .connected, log: "已连接")
             sendViewportIfKnown()
+            // Authentication is known by now, and the caps grant may already have
+            // arrived — in that case this is the only chance to send the preset.
+            sendPendingQualityMode()
 
         case .caps:
             guard let granted = QDSK.parseCaps(body) else {
@@ -655,6 +710,9 @@ final class QDSKConnection: QDSKChannel {
             }
             setCapabilityState(.negotiated(granted))
             log("能力协商结果：0x\(String(granted.rawValue, radix: 16))")
+            // The grant usually lands after FT_HELLO, so this is where a preset
+            // chosen before connecting actually goes out.
+            sendPendingQualityMode()
 
         case .video:
             handleVideo(header: header, body: body)
