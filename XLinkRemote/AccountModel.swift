@@ -116,11 +116,12 @@ final class AccountModel: ObservableObject {
     }
 
     func signOut() async {
-        // `logout()` is mutating: it clears the tokens it holds. The copy made
-        // by `if let` cannot be mutated, so the call goes through the property
-        // itself; the cleared tokens are irrelevant because they are dropped on
-        // the next line anyway.
-        try? await client?.logout()
+        // `logout()` is mutating, and a mutating async call cannot go through an
+        // actor-isolated property: the await would suspend with `self` half
+        // mutated. A local copy is the way out. The tokens it clears belong to a
+        // client that is dropped a few lines below anyway.
+        var local = client
+        try? await local?.logout()
         AccountKeychain.set(nil, account: SecretAccount.access)
         AccountKeychain.set(nil, account: SecretAccount.refresh)
         let defaults = UserDefaults.standard
