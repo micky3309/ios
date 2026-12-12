@@ -282,7 +282,8 @@ struct ContentView: View {
     }
 
     private func disconnectFromPanel() {
-        destination = nil        stopConnection()
+        destination = nil
+        stopConnection()
     }
 
     // MARK: Connection wiring
