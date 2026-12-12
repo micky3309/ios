@@ -1,4 +1,4 @@
-﻿import Foundation
+import Foundation
 
 // MARK: - Account API models
 //
@@ -321,7 +321,7 @@ struct AccountClient {
         }
     }
 
-    func logout() async throws {
+    mutating func logout() async throws {
         // A failed logout is not worth blocking the UI over: the local tokens
         // are cleared either way, and a server that is down cannot revoke them
         // from here anyway.

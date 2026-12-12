@@ -1,4 +1,4 @@
-﻿import Foundation
+import Foundation
 
 /// A concrete connection the shell has resolved and wants ContentView to start:
 /// host, port and the 6-digit code QDSK accepts. Produced either by the
@@ -116,9 +116,11 @@ final class AccountModel: ObservableObject {
     }
 
     func signOut() async {
-        if let client {
-            try? await client.logout()
-        }
+        // `logout()` is mutating: it clears the tokens it holds. The copy made
+        // by `if let` cannot be mutated, so the call goes through the property
+        // itself; the cleared tokens are irrelevant because they are dropped on
+        // the next line anyway.
+        try? await client?.logout()
         AccountKeychain.set(nil, account: SecretAccount.access)
         AccountKeychain.set(nil, account: SecretAccount.refresh)
         let defaults = UserDefaults.standard

@@ -785,9 +785,14 @@ final class QDSKConnection: QDSKChannel {
                 handler?(frame)
             }
 
-        case .clientHello, .input, .viewport, .text, .secHello, .secAccept:
+        case .clientHello, .input, .viewport, .text, .secHello, .secAccept,
+             .videoConf:
             // Host never sends these. Ignoring is right: closing the session
             // over one stray frame would be a worse failure than dropping it.
+            // `videoConf` is here for the same reason: `common.h` marks
+            // `FT_VCONF` as client->host, and `QDSKFrameType.isHostToClient`
+            // agrees, so it is only ever seen arriving when the two ends
+            // disagree about direction.
             log("忽略方向不符的帧：\(header.type.displayName)")
         }
     }
