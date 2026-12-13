@@ -100,6 +100,7 @@ enum AccountError: LocalizedError {
     case needServer
     case badServer
     case unauthorized
+    case badCredentials(message: String)
     case noDevice
     case noService
     case noCode
@@ -120,6 +121,9 @@ enum AccountError: LocalizedError {
             return "面板地址无效，示例：https://panel.example.com"
         case .unauthorized:
             return "登录已失效，请重新登录"
+        case let .badCredentials(message):
+            let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "用户名或口令不正确" : trimmed
         case .noDevice:
             return "账号下没有在线的设备"
         case .noService:
@@ -268,7 +272,11 @@ struct AccountClient {
     // MARK: Auth
 
     mutating func login(username: String, password: String) async throws -> AccountUser? {
-        let body = ["username": username, "password": password]
+        // 服务端只认 `name`：安卓端发的同样是 name + device_name，
+        // 发 `username` 会被当成空用户名直接 401。
+        let body = ["name": username,
+                    "password": password,
+                    "device_name": "xlink-ios"]
         let (json, _) = try await send(
             path: "/api/v1/accounts/login",
             method: "POST",
@@ -499,6 +507,11 @@ struct AccountClient {
                                          body: body,
                                          authorized: authorized,
                                          allowRefresh: false)
+            }
+            // 只有「带着会话凭证被拒」才算登录失效。登录请求本身不带凭证，
+            // 它的 401 是凭据被拒：透出服务端 error 原文，没有就让 badCredentials 兜底。
+            guard authorized else {
+                throw AccountError.badCredentials(message: Self.serverMessage(from: data))
             }
             throw AccountError.unauthorized
         }

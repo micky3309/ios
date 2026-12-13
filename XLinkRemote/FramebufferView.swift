@@ -951,9 +951,13 @@ final class FramebufferView: UIView {
             leftPad.frame = CGRect(x: 0, y: 0, width: size, height: size)
             rightPad.frame = CGRect(x: 0, y: 0, width: size, height: size)
             // Bottom corners by default, the way a desktop reaches for them.
-            leftPad.center = CGPoint(x: size / 2 + 16, y: bounds.height - size / 2 - 16)
-            rightPad.center = CGPoint(x: bounds.width - size / 2 - 16,
-                                      y: bounds.height - size / 2 - 16)
+            // 16pt 的固定边距在横屏会落进刘海/圆角安全区，控件被挡住一半，
+            // 所以按安全区（不足时用 12pt 下限）来定位。
+            let insets = padInsets
+            leftPad.center = CGPoint(x: insets.left + size / 2,
+                                     y: bounds.height - insets.bottom - size / 2)
+            rightPad.center = CGPoint(x: bounds.width - insets.right - size / 2,
+                                      y: bounds.height - insets.bottom - size / 2)
             restorePadPosition(leftPad, key: Self.leftPadKey)
             restorePadPosition(rightPad, key: Self.rightPadKey)
         }
@@ -973,13 +977,31 @@ final class FramebufferView: UIView {
         clampPad(pad)
     }
 
+    /// Pads must stay inside the tappable area: in landscape the physical left
+    /// edge sits under the notch / rounded corner, so a pad parked at 16pt is
+    /// half hidden and hard to hit. Keep clear of the window's safe area, and
+    /// never drop below `minimum` (the insets are zero on a non-notched screen
+    /// or before the view joins a window).
+    private var padInsets: UIEdgeInsets {
+        let minimum: CGFloat = 12
+        let safe = window?.safeAreaInsets ?? .zero
+        return UIEdgeInsets(top: max(safe.top, minimum),
+                            left: max(safe.left, minimum),
+                            bottom: max(safe.bottom, minimum),
+                            right: max(safe.right, minimum))
+    }
+
     private func clampPad(_ pad: UIView) {
         let half = pad.bounds.width / 2
-        let margin: CGFloat = 4
+        let insets = padInsets
         guard bounds.width > half * 2, bounds.height > half * 2 else { return }
+        let minX = insets.left + half
+        let maxX = max(minX, bounds.width - insets.right - half)
+        let minY = insets.top + half
+        let maxY = max(minY, bounds.height - insets.bottom - half)
         pad.center = CGPoint(
-            x: min(max(pad.center.x, half + margin), bounds.width - half - margin),
-            y: min(max(pad.center.y, half + margin), bounds.height - half - margin))
+            x: min(max(pad.center.x, minX), maxX),
+            y: min(max(pad.center.y, minY), maxY))
     }
 
     private func savePadPosition(_ pad: UIView) {
