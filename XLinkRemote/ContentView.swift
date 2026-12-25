@@ -392,9 +392,10 @@ struct ContentView: View {
             logLines.removeAll()
             qdskState = .connecting
             appendLog("正在建立一键穿透：" + route.gatewayHost + ":" + String(route.gatewayPort))
-            let provider: XtunTicketProvider = { [weak account] deviceId, serviceName in
-                guard let account else { throw AccountError.needLogin }
-                return try await account.gatewayTicket(deviceId: deviceId, serviceName: serviceName)
+            let accountForTickets = self.account
+            let provider: XtunTicketProvider = { [accountForTickets] deviceId, serviceName in
+                return try await accountForTickets.gatewayTicket(deviceId: deviceId,
+                                                                 serviceName: serviceName)
             }
             let tunnel = XtunTunnel(ticketProvider: provider)
             xtunTunnel = tunnel
