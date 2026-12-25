@@ -26,8 +26,9 @@ enum XtunTunnelError: LocalizedError {
 /// Native client side of XTun's QTGW relay (the same wire protocol as the Go
 /// xtun-gw and Android XtunTunnel). It listens only on 127.0.0.1. For each
 /// loopback connection it opens a fresh pinned TLS connection to the gateway,
-/// sends [Q T G W][deviceId NUL][serviceName NUL][16-byte nonce][32-byte ticket],
-/// then transparently relays bytes in both directions. QDSK end-to-end
+/// negotiates QTGW with ALPN qtun-gw/1, sends the Go-compatible short client
+/// header [QTGW][version][service length][32-byte ticket][service UTF-8], then
+/// transparently relays bytes in both directions. QDSK end-to-end
 /// encryption, PAKE and the connect code stay untouched above this relay.
 final class XtunTunnel {
     private let queue = DispatchQueue(label: "com.xlink.xtun-tunnel")
@@ -175,6 +176,8 @@ final class XtunTunnel {
             tcp.connectionTimeout = 10
         }
         let tls = NWProtocolTLS.Options()
+        // The QTGW listener negotiates qtun-gw/1 (TLS 1.2+), matching Android/Go.
+        sec_protocol_options_add_tls_application_protocol(tls.securityProtocolOptions, "qtun-gw/1")
         let verifyQueue = queue
         sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { secTrust, _, complete in
             complete(XtunTunnel.certificateMatchesPin(secTrust, expected: pin))
@@ -243,6 +246,9 @@ final class XtunTunnel {
         }
     }
 
+    /// QTGW client hello, byte-for-byte with Go gwproto.WriteClientHeader:
+    /// magic(4) | version u16 BE | serviceLen u16 BE | ticket(32 raw) | service(UTF-8).
+    /// The device id is only used to sign the ticket; it is not part of this header.
     private func sendGatewayPrelude(bridge: Bridge, route: XtunRoute, ticket: ConnectTicket) {
         guard !bridge.closed else { return }
         guard let ticketHex = ticket.ticket?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -250,14 +256,18 @@ final class XtunTunnel {
             retire(bridge, reason: "网关票据格式无效")
             return
         }
-        let nonce = (0..<16).map { _ in UInt8.random(in: 0...255) }
+        let service = Array(route.serviceName.utf8)
+        guard !service.isEmpty, service.count <= 255 else {
+            retire(bridge, reason: "隧道名长度不合法（\(service.count) 字节）")
+            return
+        }
         var hello = Array("QTGW".utf8)
-        hello.append(contentsOf: Array(route.deviceId.utf8))
-        hello.append(0)
-        hello.append(contentsOf: Array(route.serviceName.utf8))
-        hello.append(0)
-        hello.append(contentsOf: nonce)
+        hello.append(0) // protocol version 1, big-endian
+        hello.append(1)
+        hello.append(UInt8((service.count >> 8) & 0xff))
+        hello.append(UInt8(service.count & 0xff))
         hello.append(contentsOf: ticketBytes)
+        hello.append(contentsOf: service)
         bridge.remote.send(content: Data(hello), completion: .contentProcessed { [weak self, weak bridge] error in
             guard let self, let bridge else { return }
             self.queue.async {
