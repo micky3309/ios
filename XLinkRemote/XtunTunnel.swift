@@ -179,7 +179,11 @@ final class XtunTunnel {
         // The QTGW listener negotiates qtun-gw/1 (TLS 1.2+), matching Android/Go.
         sec_protocol_options_add_tls_application_protocol(tls.securityProtocolOptions, "qtun-gw/1")
         let verifyQueue = queue
-        sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { secTrust, _, complete in
+        sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { _, secTrust, complete in
+            guard let secTrust else {
+                complete(false)
+                return
+            }
             complete(XtunTunnel.certificateMatchesPin(secTrust, expected: pin))
         }, verifyQueue)
         parameters.defaultProtocolStack.applicationProtocols.insert(tls, at: 0)
@@ -374,7 +378,7 @@ final class XtunTunnel {
         guard let publicKey = SecCertificateCopyKey(certificate) else { return nil }
         var error: Unmanaged<CFError>?
         guard let rawRef = SecKeyCopyExternalRepresentation(publicKey, &error) else { return nil }
-        let raw = rawRef.takeRetainedValue() as Data
+        let raw = rawRef as Data
         let point = Array(raw)
         if point.count == 65 && point.first == 0x04 {
             return wrap(0x30, algorithmIdentifier("06072a8648ce3d0201", "06082a8648ce3d030107") + wrap(0x03, [0] + point))
