@@ -180,10 +180,6 @@ final class XtunTunnel {
         sec_protocol_options_add_tls_application_protocol(tls.securityProtocolOptions, "qtun-gw/1")
         let verifyQueue = queue
         sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { _, secTrust, complete in
-            guard let secTrust else {
-                complete(false)
-                return
-            }
             complete(XtunTunnel.certificateMatchesPin(secTrust, expected: pin))
         }, verifyQueue)
         parameters.defaultProtocolStack.applicationProtocols.insert(tls, at: 0)
