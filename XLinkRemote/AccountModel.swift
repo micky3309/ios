@@ -206,34 +206,58 @@ final class AccountModel: ObservableObject {
 
     // MARK: Resolving a connection
 
-    /// Ticket for one device/service, then the parts iOS can use.
+    /// Resolve an account device tap.  The panel's /connect response only
+    /// carries a short-lived code and directory data; the NAT traversal data
+    /// plane lives behind /tickets, exactly as in the Android one-click flow.
     private func resolve(device: RemoteDevice,
                          service: DeviceService,
                          typedCode: String) async throws -> DirectConnectRequest {
         guard isSignedIn, var client else { throw AccountError.needLogin }
-        let ticket = try await client.connect(deviceId: device.id, serviceKey: service.key)
+        let connection = try await client.connect(deviceId: device.id, serviceKey: service.key)
         self.client = client
         persistTokens()
-        let code = try resolveCode(typed: typedCode, from: ticket)
-        if let host = ticket.host, let port = ticket.remotePort, !host.isEmpty, port > 0 {
+        let code = try resolveCode(typed: typedCode, from: connection)
+
+        // Current panels return gateway metadata only from /tickets.  The
+        // ticket signed here is a probe for that metadata and is deliberately
+        // discarded: XtunTunnel signs a fresh single-use ticket per local TCP
+        // connection.  Prefer the relay even when a public host is listed so
+        // account connections also work behind CGNAT.
+        let serviceName = service.name ?? connection.serviceName ?? ""
+        guard !serviceName.isEmpty else {
+            throw AccountError.noDirectRoute(service: service.label, gateway: connection.gatewayHost)
+        }
+        do {
+            let probe = try await gatewayTicket(deviceId: device.id, serviceName: serviceName)
+            guard let gatewayHost = probe.gatewayHost, !gatewayHost.isEmpty,
+                  let gatewayPort = probe.gatewayPort, gatewayPort > 0 else {
+                throw AccountError.noDirectRoute(service: service.label, gateway: probe.gatewayHost)
+            }
+            // An empty pin is allowed here only for gateways that do not pin;
+            // XtunTunnel currently requires a pin, so surface a clear error.
+            let cert = probe.certSha256 ?? connection.certSha256 ?? ""
+            guard !cert.isEmpty else {
+                throw AccountError.noDirectRoute(service: service.label, gateway: gatewayHost)
+            }
             return DirectConnectRequest(
-                host: host, port: port, code: code,
-                origin: "\(device.displayName) · \(service.label) · 直连", tunnel: nil)
+                host: "127.0.0.1", port: 0, code: code,
+                origin: "\(device.displayName) · \(service.label) · 一键穿透",
+                tunnel: XtunRoute(deviceId: device.id, serviceName: serviceName,
+                                  gatewayHost: gatewayHost, gatewayPort: gatewayPort,
+                                  certSha256: cert))
+        } catch AccountError.unauthorized {
+            throw AccountError.unauthorized
+        } catch {
+            // Compatibility with older panels that advertised a directly
+            // reachable public host/port on /connect instead of a gateway.
+            if let host = connection.host, !host.isEmpty,
+               let port = connection.remotePort, port > 0 {
+                return DirectConnectRequest(
+                    host: host, port: port, code: code,
+                    origin: "\(device.displayName) · \(service.label) · 直连", tunnel: nil)
+            }
+            throw error
         }
-        // No published port: the device is behind NAT. Keep the QDSK code and
-        // let ContentView start the native QTGW tunnel to this device service.
-        guard let gatewayHost = ticket.gatewayHost, !gatewayHost.isEmpty,
-              let gatewayPort = ticket.gatewayPort, gatewayPort > 0,
-              let serviceName = service.name, !serviceName.isEmpty,
-              let cert = ticket.certSha256, !cert.isEmpty else {
-            throw AccountError.noDirectRoute(service: service.label, gateway: ticket.gatewayHost)
-        }
-        return DirectConnectRequest(
-            host: "127.0.0.1", port: 0, code: code,
-            origin: "\(device.displayName) · \(service.label) · 一键穿透",
-            tunnel: XtunRoute(deviceId: device.id, serviceName: serviceName,
-                              gatewayHost: gatewayHost, gatewayPort: gatewayPort,
-                              certSha256: cert))
     }
 
     /// Fresh single-use gateway ticket for one relayed TCP connection. Called by

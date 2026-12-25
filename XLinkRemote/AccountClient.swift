@@ -413,7 +413,8 @@ struct AccountClient {
     mutating func connect(deviceId: String, serviceKey: String?) async throws -> ConnectTicket {
         var body: [String: Any] = ["device_id": deviceId]
         if let serviceKey, !serviceKey.isEmpty {
-            body["service"] = serviceKey
+            // Current panel handlers decode service_id (name or numeric id).
+            body["service_id"] = serviceKey
         }
         let (json, _) = try await send(path: "/api/v1/connect",
                                        method: "POST",

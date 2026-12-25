@@ -373,8 +373,8 @@ final class XtunTunnel {
     private static func spkiDER(from certificate: SecCertificate) -> [UInt8]? {
         guard let publicKey = SecCertificateCopyKey(certificate) else { return nil }
         var error: Unmanaged<CFError>?
-        guard let rawRef = SecKeyCopyExternalRepresentation(publicKey, &error),
-              let raw = rawRef.takeRetainedValue() as Data? else { return nil }
+        guard let rawRef = SecKeyCopyExternalRepresentation(publicKey, &error) else { return nil }
+        let raw = rawRef.takeRetainedValue() as Data
         let point = Array(raw)
         if point.count == 65 && point.first == 0x04 {
             return wrap(0x30, algorithmIdentifier("06072a8648ce3d0201", "06082a8648ce3d030107") + wrap(0x03, [0] + point))
