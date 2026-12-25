@@ -43,11 +43,23 @@ struct DeviceService {
         return "服务"
     }
 
-    var isDesktop: Bool {
+    // Keep the host's desktop service selection automatic, matching Android's
+    // HomeActivity.pickDesktopService(). Device lists can also contain www,
+    // phone, rdp, ssh and other tunnels; the first entry is not necessarily
+    // the screen-sharing endpoint.
+    private static let desktopHints = ["qdsk", "xdesk", "xlink", "desk", "screen", "remote", "vnc", "桌面", "远程"]
+    private static let otherHints = ["rdp", "ssh", "http", "https", "www", "web", "smb", "ftp", "mysql", "postgres", "redis", "mongo", "数据库", "网页"]
+
+    var desktopScore: Int {
         let p = (proto ?? "").lowercased()
         let n = (name ?? "").lowercased()
-        return p == "qdsk" || n.contains("desk") || n.contains("桌面")
+        var score = 0
+        if p == "qdsk" || Self.desktopHints.contains(where: { n.contains($0) }) { score += 3 }
+        if Self.otherHints.contains(where: { n.contains($0) }) { score -= 3 }
+        return score
     }
+
+    var isDesktop: Bool { desktopScore > 0 }
 
     var detail: String {
         var parts: [String] = []
@@ -65,8 +77,15 @@ struct RemoteDevice {
 
     var displayName: String { name.isEmpty ? "设备 \(id.prefix(8))" : name }
 
+    /// Highest-scoring desktop service; ties keep the panel's ordering.
     var desktopService: DeviceService? {
-        services.first(where: { $0.isDesktop }) ?? services.first
+        guard var best = services.first else { return nil }
+        var bestScore = best.desktopScore
+        for candidate in services.dropFirst() {
+            let score = candidate.desktopScore
+            if score > bestScore { best = candidate; bestScore = score }
+        }
+        return best
     }
 }
 

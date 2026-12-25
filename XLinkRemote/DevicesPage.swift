@@ -13,7 +13,6 @@ struct DevicesPage: View {
 
     @State private var busyDeviceID: String?
     @State private var banner: String?
-    @State private var pickerDevice: RemoteDevice?
 
     var body: some View {
         ScrollView {
@@ -44,22 +43,6 @@ struct DevicesPage: View {
             if account.isSignedIn, account.lastLoaded == nil {
                 Task { @MainActor in await account.refreshDirectory() }
             }
-        }
-        .confirmationDialog("选择要连接的服务",
-                            isPresented: Binding(
-                                get: { pickerDevice != nil },
-                                set: { if !$0 { pickerDevice = nil } }),
-                            titleVisibility: .visible) {
-            if let device = pickerDevice {
-                ForEach(Array(device.services.enumerated()), id: \.offset) { _, service in
-                    Button(service.label) {
-                        let picked = service
-                        pickerDevice = nil
-                        connect(device: device, service: picked)
-                    }
-                }
-            }
-            Button("取消", role: .cancel) { pickerDevice = nil }
         }
     }
 
@@ -137,7 +120,7 @@ struct DevicesPage: View {
                 }
             }
 
-            Text("点设备就连接；同一台机器有多个服务时会先让你选一个。")
+            Text("点设备就自动连接已配置的桌面服务；其他服务不会弹出让你挑选。")
                 .font(XTheme.Font_.caption)
                 .foregroundStyle(XTheme.textTertiary)
         }
@@ -170,11 +153,10 @@ struct DevicesPage: View {
                 banner = AccountError.noService.errorDescription
                 return
             }
-            if device.services.count > 1 {
-                pickerDevice = device
-            } else {
-                connect(device: device, service: service)
-            }
+            // One tap = connect to the host's desktop tunnel. Do not ask the
+            // user to choose among unrelated published services (www, phone,
+            // etc.); the host's configured desktop service is chosen here.
+            connect(device: device, service: service)
         } label: {
             HStack(alignment: .top, spacing: XTheme.Space.m) {
                 Image(systemName: "desktopcomputer")
