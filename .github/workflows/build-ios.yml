@@ -43,7 +43,7 @@ jobs:
     # cancelled with runner_id=0 and steps=0 after 15 minutes -- so the build is
     # moved to the arm64 standard pool. The host architecture does not change the
     # artifact: the build is ARCHS=arm64 ONLY_ACTIVE_ARCH=NO and unsigned.
-    runs-on: macos-26
+    runs-on: macos-15
 
     # Writing the failure log to the ci-logs branch needs more than the default
     # read-only token.
