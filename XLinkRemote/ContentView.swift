@@ -24,7 +24,13 @@ import CoreGraphics
 
 struct ContentView: View {
 
+    /// Owned here rather than inside ShellView: the tunnel needs fresh gateway
+    /// tickets while the remote screen has already replaced the shell.
+    @StateObject private var account = AccountModel()
     @State private var settings = SettingsStore.load()
+    /// Client-side QTGW relay for an account device without a published port.
+    /// The native QDSK connection only ever talks to 127.0.0.1:<localPort>.
+    @State private var xtunTunnel: XtunTunnel?
     @State private var connectionState: RFBConnectionState = .idle
     @State private var logLines: [String] = []
     @State private var frameImage: CGImage?
@@ -91,6 +97,7 @@ struct ContentView: View {
                 remoteScreen
             } else {
                 ShellView(
+                    account: account,
                     settings: $settings,
                     state: connectionState,
                     qdskState: qdskState,
@@ -365,11 +372,56 @@ struct ContentView: View {
     /// Hands a resolved endpoint (device card / 6-digit code path) to the
     /// ordinary connect path.
     ///
-    /// The panel hands back a code and, when the host publishes a port, a
-    /// direct `host:port`. iOS has no tunnel client, so only that direct route
-    /// is usable here; when it is missing the AccountModel already failed with
-    /// an actionable message instead of calling this.
+    /// The panel hands back either a direct host/port or an XtunRoute. A direct
+    /// route starts immediately as before. A tunnel route first binds a loopback
+    /// listener; only when it is ready do we point the ordinary QDSK client at it.
     private func connectDirect(_ request: DirectConnectRequest) {
+        if let route = request.tunnel {
+            connection?.disconnect()
+            qdskConnection?.disconnect()
+            stopTunnel()
+            connectionState = .idle
+            settings.remoteProtocol = .qdsk
+            activeProtocol = .qdsk
+            if !request.code.isEmpty { settings.password = request.code }
+            connectedHost = request.origin
+            connectedAt = nil
+            frameImage = nil
+            framebufferSize = .zero
+            qdskStats = QDSKStats()
+            logLines.removeAll()
+            qdskState = .connecting
+            appendLog("正在建立一键穿透：" + route.gatewayHost + ":" + String(route.gatewayPort))
+            let provider: XtunTicketProvider = { [weak account] deviceId, serviceName in
+                guard let account else { throw AccountError.needLogin }
+                return try await account.gatewayTicket(deviceId: deviceId, serviceName: serviceName)
+            }
+            let tunnel = XtunTunnel(ticketProvider: provider)
+            xtunTunnel = tunnel
+            Task {
+                do {
+                    let port = try await tunnel.start(route: route)
+                    await MainActor.run {
+                        guard self.xtunTunnel === tunnel else { tunnel.stop(); return }
+                        self.settings.host = "127.0.0.1"
+                        self.settings.port = port
+                        self.appendLog("穿透隧道已就绪，开始连接本机回环端口 " + String(port))
+                        self.startConnection()
+                    }
+                } catch {
+                    await MainActor.run {
+                        guard self.xtunTunnel === tunnel else { return }
+                        self.xtunTunnel = nil
+                        tunnel.stop()
+                        let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                        self.qdskState = .failed("一键穿透失败：" + message)
+                        self.appendLog("一键穿透失败：" + message)
+                    }
+                }
+            }
+            return
+        }
+        stopTunnel()
         settings.host = request.host
         settings.port = request.port
         settings.remoteProtocol = .qdsk
@@ -380,10 +432,17 @@ struct ContentView: View {
         startConnection()
     }
 
+    /// Stop the relay (listener + any QDSK loopback sockets) and drop ownership.
+    private func stopTunnel() {
+        xtunTunnel?.stop()
+        xtunTunnel = nil
+    }
+
     private func startConnection() {
         let host = settings.host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !host.isEmpty else {
-            connectionState = .failed("请先填服务器地址")
+            if activeProtocol == .qdsk { qdskState = .failed("请先填服务器地址") }
+            else { connectionState = .failed("请先填服务器地址") }
             return
         }
 
@@ -463,7 +522,9 @@ struct ContentView: View {
             case .failed(let message):
                 self.appendLog("连接失败：\(message)")
                 self.connectedAt = nil
+                self.stopTunnel()
             case .idle:
+                self.stopTunnel()
                 self.frameImage = nil
                 self.framebufferSize = .zero
                 self.connectedAt = nil
@@ -499,6 +560,7 @@ struct ContentView: View {
     private func stopConnection() {
         connection?.disconnect()
         qdskConnection?.disconnect()
+        stopTunnel()
         connectionState = .idle
         qdskState = .idle
         frameImage = nil

@@ -1,14 +1,25 @@
 import Foundation
 
+/// Parameters for the client-side QTGW relay. The account token never reaches
+/// this layer: XtunTunnel asks AccountModel for a fresh short-lived ticket.
+struct XtunRoute: Equatable {
+    let deviceId: String
+    let serviceName: String
+    let gatewayHost: String
+    let gatewayPort: UInt16
+    let certSha256: String
+}
+
 /// A concrete connection the shell has resolved and wants ContentView to start:
-/// host, port and the 6-digit code QDSK accepts. Produced either by the
-/// address form (user typed it) or by the account path (panel handed it over).
+/// either a direct host/port or a local loopback port served by XtunTunnel.
 struct DirectConnectRequest: Equatable {
     let host: String
     let port: UInt16
     let code: String
     /// Where the values came from, for the log line and the connected banner.
     let origin: String
+    /// Non-nil when the target is reachable only through an XTun gateway.
+    let tunnel: XtunRoute?
 }
 
 /// Account state for the pre-connect shell: who is signed in, what devices the
@@ -203,15 +214,48 @@ final class AccountModel: ObservableObject {
         let ticket = try await client.connect(deviceId: device.id, serviceKey: service.key)
         self.client = client
         persistTokens()
-        guard let host = ticket.host, let port = ticket.remotePort else {
-            throw AccountError.noDirectRoute(service: service.label,
-                                             gateway: ticket.gatewayHost)
+        let code = try resolveCode(typed: typedCode, from: ticket)
+        if let host = ticket.host, let port = ticket.remotePort, !host.isEmpty, port > 0 {
+            return DirectConnectRequest(
+                host: host, port: port, code: code,
+                origin: "\(device.displayName) · \(service.label) · 直连", tunnel: nil)
+        }
+        // No published port: the device is behind NAT. Keep the QDSK code and
+        // let ContentView start the native QTGW tunnel to this device service.
+        guard let gatewayHost = ticket.gatewayHost, !gatewayHost.isEmpty,
+              let gatewayPort = ticket.gatewayPort, gatewayPort > 0,
+              let serviceName = service.name, !serviceName.isEmpty,
+              let cert = ticket.certSha256, !cert.isEmpty else {
+            throw AccountError.noDirectRoute(service: service.label, gateway: ticket.gatewayHost)
         }
         return DirectConnectRequest(
-            host: host,
-            port: port,
-            code: try resolveCode(typed: typedCode, from: ticket),
-            origin: "\(device.displayName) · \(service.label)")
+            host: "127.0.0.1", port: 0, code: code,
+            origin: "\(device.displayName) · \(service.label) · 一键穿透",
+            tunnel: XtunRoute(deviceId: device.id, serviceName: serviceName,
+                              gatewayHost: gatewayHost, gatewayPort: gatewayPort,
+                              certSha256: cert))
+    }
+
+    /// Fresh single-use gateway ticket for one relayed TCP connection. Called by
+    /// XtunTunnel on a background task; AccountModel is main-actor isolated so
+    /// token refresh/persistence stays atomic with directory requests.
+    func gatewayTicket(deviceId: String, serviceName: String) async throws -> ConnectTicket {
+        guard isSignedIn, var client else { throw AccountError.needLogin }
+        do {
+            let ticket = try await client.gatewayTicket(deviceId: deviceId, serviceName: serviceName)
+            self.client = client
+            persistTokens()
+            return ticket
+        } catch AccountError.unauthorized {
+            self.client = client
+            persistTokens()
+            await signOut()
+            throw AccountError.unauthorized
+        } catch {
+            self.client = client
+            persistTokens()
+            throw error
+        }
     }
 
     /// Typed digits win over the panel's code (matching the Android client): a

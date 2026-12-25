@@ -43,6 +43,7 @@ enum ShellTab: Int, CaseIterable, Identifiable {
 /// takeover that happens once a session is up (`isShowingRemote` replaces the
 /// shell entirely). A plain container keeps that one transition in one place.
 struct ShellView: View {
+    @ObservedObject var account: AccountModel
     @Binding var settings: AppSettings
     let state: RFBConnectionState
     let qdskState: QDSKConnectionState
@@ -51,7 +52,6 @@ struct ShellView: View {
     let onCancel: () -> Void
     let onRequestConnect: (DirectConnectRequest) -> Void
 
-    @StateObject private var account = AccountModel()
     @State private var tab: ShellTab = .direct
     @State private var showLogin = false
     /// 偏好设置面板开着时，底部 tab 仍然可见但点不动（安卓 v58 的

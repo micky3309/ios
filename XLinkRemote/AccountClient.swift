@@ -79,10 +79,9 @@ struct AccountTunnel {
     var online: Bool
 }
 
-/// What /api/v1/connect handed back. Only the fields iOS can actually use are
-/// modelled: `ticket`/`cert_sha256` describe the QUIC gateway, which the iOS
-/// client does not speak, so they are parsed but never thrown away silently —
-/// their absence from a resolved target is reported to the user instead.
+/// Ticket returned by /api/v1/connect or /api/v1/tickets. A direct target has
+/// `host` + `remotePort`; a NATed target only has the QTGW gateway fields and
+/// must be reached through XtunTunnel (ticket is single-use and short-lived).
 struct ConnectTicket {
     var host: String?
     var remotePort: UInt16?
@@ -90,6 +89,8 @@ struct ConnectTicket {
     var serviceName: String?
     var gatewayHost: String?
     var gatewayPort: UInt16?
+    var ticket: String?
+    var certSha256: String?
 }
 
 // MARK: - Errors
@@ -131,9 +132,9 @@ enum AccountError: LocalizedError {
         case .noCode:
             return "连接码必须是 6 位数字"
         case let .noDirectRoute(service, gateway):
-            var text = "服务端没有返回「\(service)」的直连地址。iOS 端没有隧道转发，请改用「地址 + 端口」连接。"
+            var text = "服务端没有返回「\(service)」的直连或一键穿透地址。请确认设备在线、网关已就绪后重试。"
             if let gateway, !gateway.isEmpty {
-                text += "\n网关：\(gateway)：iOS 版暂不支持经网关转发。"
+                text += "\n网关：\(gateway)：请检查该设备的穿透服务是否已开启。"
             }
             return text
         case let .http(status, message):
@@ -443,7 +444,33 @@ struct AccountClient {
             gatewayHost: AccountClient.string(container["gateway_host"])
                 ?? AccountClient.string(payload["gateway_host"]),
             gatewayPort: AccountClient.port(container["gateway_port"])
-                ?? AccountClient.port(payload["port"]))
+                ?? AccountClient.port(payload["port"]),
+            ticket: AccountClient.string(container["ticket"]) ?? AccountClient.string(payload["ticket"]),
+            certSha256: AccountClient.string(container["cert_sha256"]) ?? AccountClient.string(payload["cert_sha256"]))
+    }
+
+    /// Sign a fresh single-use QTGW ticket. This is deliberately separate from
+    /// /connect: the gateway ticket is per TCP connection and expires quickly,
+    /// so XtunTunnel asks for a new one for every local socket it relays.
+    mutating func gatewayTicket(deviceId: String, serviceName: String) async throws -> ConnectTicket {
+        let (json, _) = try await send(path: "/api/v1/tickets",
+                                       method: "POST",
+                                       body: ["device_id": deviceId, "service": serviceName],
+                                       authorized: true,
+                                       allowRefresh: true)
+        guard let payload = AccountClient.dictionary(json) else {
+            throw AccountError.decoding("签票响应不是对象")
+        }
+        let container = AccountClient.dictionary(payload["data"]) ?? AccountClient.dictionary(payload["tunnel"]) ?? payload
+        guard let ticket = AccountClient.string(container["ticket"]) ?? AccountClient.string(payload["ticket"]) else {
+            throw AccountError.message("服务端没有返回穿透票据，请确认该设备的网关服务已就绪")
+        }
+        return ConnectTicket(
+            host: nil, remotePort: nil, code: nil, serviceName: serviceName,
+            gatewayHost: AccountClient.string(container["gateway_host"]) ?? AccountClient.string(payload["gateway_host"]),
+            gatewayPort: AccountClient.port(container["gateway_port"]) ?? AccountClient.port(payload["gateway_port"]),
+            ticket: ticket,
+            certSha256: AccountClient.string(container["cert_sha256"]) ?? AccountClient.string(payload["cert_sha256"]))
     }
 
     // MARK: Transport
