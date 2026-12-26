@@ -31,6 +31,15 @@ struct ContentView: View {
     /// Client-side QTGW relay for an account device without a published port.
     /// The native QDSK connection only ever talks to 127.0.0.1:<localPort>.
     @State private var xtunTunnel: XtunTunnel?
+    /// P4: 直连（P2P）内核是否已启动/在跑。置位后 stopTunnel 负责把它停掉。
+    @State private var directKernelOn = false
+    /// 每次连接/拆除自增：异步的直连启动回调只有代次一致时才允许生效。
+    @State private var connectEpoch = 0
+    /// 直连中断时回退 QTGW 中继所需的原始路由与签票闭包。
+    @State private var fallbackRoute: XtunRoute?
+    @State private var fallbackProvider: XtunTicketProvider?
+    /// 直连建立后每 2 秒查询内核状态，发现内核退出/回退就切回中继。
+    @State private var directWatchdog: Task<Void, Never>?
     @State private var connectionState: RFBConnectionState = .idle
     @State private var logLines: [String] = []
     @State private var frameImage: CGImage?
@@ -391,35 +400,41 @@ struct ContentView: View {
             qdskStats = QDSKStats()
             logLines.removeAll()
             qdskState = .connecting
-            appendLog("正在建立一键穿透：" + route.gatewayHost + ":" + String(route.gatewayPort))
             let accountForTickets = self.account
             let provider: XtunTicketProvider = { [accountForTickets] deviceId, serviceName in
                 return try await accountForTickets.gatewayTicket(deviceId: deviceId,
                                                                  serviceName: serviceName)
             }
-            let tunnel = XtunTunnel(ticketProvider: provider)
-            xtunTunnel = tunnel
-            Task {
-                do {
-                    let port = try await tunnel.start(route: route)
-                    await MainActor.run {
-                        guard self.xtunTunnel === tunnel else { tunnel.stop(); return }
+            fallbackRoute = route
+            fallbackProvider = provider
+            let epoch = connectEpoch
+            if let direct = request.direct, XtunDirectKernel.isLinked {
+                // P4 双轨：先试 P2P 直连（总时限 4s），失败/超时自动无感回退 QTGW 中继。
+                let config = XtunDirectKernel.configJSON(route: direct)
+                appendLog("正在建立 P2P 直连：" + direct.serviceName + "（失败或超时自动回退中继）")
+                directKernelOn = true
+                DirectKernelQueue.shared.start(config) { status in
+                    // completion 已在主队列
+                    guard self.connectEpoch == epoch else { return }
+                    if status.isDirect, let port = status.localPort, port > 0, port <= 65535 {
                         self.settings.host = "127.0.0.1"
-                        self.settings.port = port
-                        self.appendLog("穿透隧道已就绪，开始连接本机回环端口 " + String(port))
+                        self.settings.port = UInt16(port)
+                        let rtt = String(format: "%.0f", status.rttMs ?? 0)
+                        self.appendLog("P2P 直连已建立：carrier=p2p，对端 " + (status.peer ?? "?")
+                                       + "，RTT " + rtt + " ms，本机端口 " + String(port))
                         self.startConnection()
-                    }
-                } catch {
-                    await MainActor.run {
-                        guard self.xtunTunnel === tunnel else { return }
-                        self.xtunTunnel = nil
-                        tunnel.stop()
-                        let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-                        self.qdskState = .failed("一键穿透失败：" + message)
-                        self.appendLog("一键穿透失败：" + message)
+                        self.startDirectWatchdog(epoch: epoch)
+                    } else {
+                        let reason = status.error ?? ("carrier=" + status.carrier)
+                        self.appendLog("P2P 直连未建立（" + reason + "），回退 QTGW 中继")
+                        self.directKernelOn = false
+                        DirectKernelQueue.shared.stop()
+                        self.startRelayTunnel(route: route, provider: provider, reason: nil)
                     }
                 }
+                return
             }
+            startRelayTunnel(route: route, provider: provider, reason: nil)
             return
         }
         stopTunnel()
@@ -433,10 +448,102 @@ struct ContentView: View {
         startConnection()
     }
 
-    /// Stop the relay (listener + any QDSK loopback sockets) and drop ownership.
-    private func stopTunnel() {
+    /// 启动 QTGW 中继隧道（场外中继），就绪后把普通 QDSK 客户端指到回环端口。
+    /// `reason` 非空表示这是从直连回退过来的。
+    private func startRelayTunnel(route: XtunRoute, provider: @escaping XtunTicketProvider, reason: String?) {
+        if let reason, !reason.isEmpty {
+            appendLog("正在回退 QTGW 中继 " + route.gatewayHost + ":" + String(route.gatewayPort)
+                      + "（" + reason + "）")
+        } else {
+            appendLog("正在建立一键穿透：" + route.gatewayHost + ":" + String(route.gatewayPort))
+        }
+        let epoch = connectEpoch
+        let tunnel = XtunTunnel(ticketProvider: provider)
+        xtunTunnel = tunnel
+        Task {
+            do {
+                let port = try await tunnel.start(route: route)
+                await MainActor.run {
+                    guard self.xtunTunnel === tunnel, self.connectEpoch == epoch else {
+                        tunnel.stop()
+                        return
+                    }
+                    self.settings.host = "127.0.0.1"
+                    self.settings.port = port
+                    self.appendLog("穿透隧道已就绪，开始连接本机回环端口 " + String(port))
+                    self.startConnection()
+                }
+            } catch {
+                await MainActor.run {
+                    guard self.xtunTunnel === tunnel, self.connectEpoch == epoch else { return }
+                    self.xtunTunnel = nil
+                    tunnel.stop()
+                    let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                    self.qdskState = .failed("一键穿透失败：" + message)
+                    self.appendLog("一键穿透失败：" + message)
+                }
+            }
+        }
+    }
+
+    /// 直连在会话进行中失效（内核退出 / carrier 不再是 p2p / QDSK 套接字失败）：
+    /// 停掉直连内核，用同一连接码与原始路由重建 QTGW 中继并重连 QDSK。
+    private func fallbackToRelay(reason: String) {
+        guard let route = fallbackRoute, let provider = fallbackProvider else {
+            stopTunnel()
+            qdskState = .failed("直连中断：" + reason)
+            return
+        }
+        directWatchdog?.cancel()
+        directWatchdog = nil
+        if directKernelOn {
+            directKernelOn = false
+            DirectKernelQueue.shared.stop()
+        }
         xtunTunnel?.stop()
         xtunTunnel = nil
+        appendLog("P2P 直连中断（" + reason + "），切回 QTGW 中继")
+        qdskState = .connecting
+        startRelayTunnel(route: route, provider: provider, reason: "直连中断")
+    }
+
+    /// 直连建立后的看门狗：每 2 秒查一次 Go 内核状态，发现内核已停/不再 p2p 就回退中继。
+    private func startDirectWatchdog(epoch: Int) {
+        directWatchdog?.cancel()
+        directWatchdog = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                if Task.isCancelled { return }
+                let status: DirectKernelStatus = await withCheckedContinuation { continuation in
+                    DirectKernelQueue.shared.status { continuation.resume(returning: $0) }
+                }
+                if Task.isCancelled { return }
+                if !status.isDirect {
+                    await MainActor.run {
+                        guard self.connectEpoch == epoch, self.directKernelOn else { return }
+                        self.fallbackToRelay(reason: status.error ?? ("carrier=" + status.carrier))
+                    }
+                    return
+                }
+            }
+        }
+    }
+
+    /// Stop the relay (listener + any QDSK loopback sockets), the P2P direct
+    /// kernel and drop ownership. Bumps the epoch so in-flight async starts
+    /// are ignored.
+    private func stopTunnel() {
+        connectEpoch += 1
+        directWatchdog?.cancel()
+        directWatchdog = nil
+        if directKernelOn {
+            directKernelOn = false
+            DirectKernelQueue.shared.stop()
+        }
+        xtunTunnel?.stop()
+        xtunTunnel = nil
+        fallbackRoute = nil
+        fallbackProvider = nil
     }
 
     private func startConnection() {
@@ -523,9 +630,16 @@ struct ContentView: View {
             case .failed(let message):
                 self.appendLog("连接失败：\(message)")
                 self.connectedAt = nil
-                self.stopTunnel()
+                if self.directKernelOn, self.fallbackRoute != nil {
+                    // P4: 直连内核上的 QDSK 会话失败（含内核退出）→ 无感回退中继重连。
+                    self.fallbackToRelay(reason: message)
+                } else {
+                    self.stopTunnel()
+                }
             case .idle:
-                self.stopTunnel()
+                // 注意：这里不能再调 stopTunnel()——disconnect() 是异步回报 .idle 的，
+                // 在显式重连/回退时它会把刚建立的新隧道（或新直连内核）误停掉。
+                // 显式断开路径（stopConnection / connectDirect）自己会调用 stopTunnel()。
                 self.frameImage = nil
                 self.framebufferSize = .zero
                 self.connectedAt = nil

@@ -112,6 +112,18 @@ struct ConnectTicket {
     var certSha256: String?
 }
 
+/// Single-use P2P direct ticket from POST /api/v1/direct-tickets.
+/// The VPS only signs it; the actual session runs over QUIC/UDP between this
+/// device and the target PC, pinned to the server certificate fingerprint.
+struct DirectTicket {
+    var ticket: String
+    var host: String
+    var port: UInt16
+    var certSha256: String
+    var serviceName: String
+    var expiresIn: Int?
+}
+
 // MARK: - Errors
 
 enum AccountError: LocalizedError {
@@ -491,6 +503,46 @@ struct AccountClient {
             gatewayPort: AccountClient.port(container["gateway_port"]) ?? AccountClient.port(payload["gateway_port"]),
             ticket: ticket,
             certSha256: AccountClient.string(container["cert_sha256"]) ?? AccountClient.string(payload["cert_sha256"]))
+    }
+
+    /// Sign a single-use P2P direct ticket. Best effort: the panel answers 404
+    /// on older servers and 503 while direct mode is disabled; callers treat
+    /// any failure as "direct unavailable" and stay on the QTGW relay.
+    mutating func directTicket(deviceId: String, serviceName: String) async throws -> DirectTicket {
+        let (json, _) = try await send(path: "/api/v1/direct-tickets",
+                                       method: "POST",
+                                       body: ["device_id": deviceId, "service": serviceName],
+                                       authorized: true,
+                                       allowRefresh: true)
+        guard let payload = AccountClient.dictionary(json) else {
+            throw AccountError.decoding("直连签票响应不是对象")
+        }
+        let container = AccountClient.dictionary(payload["data"]) ?? payload
+        guard let ticket = AccountClient.string(container["ticket"]),
+              !ticket.isEmpty else {
+            throw AccountError.message("服务端没有返回直连票据")
+        }
+        guard let fingerprint = AccountClient.string(container["cert_sha256"]),
+              !fingerprint.isEmpty else {
+            throw AccountError.message("直连签票缺少证书指纹")
+        }
+        guard let portNumber = AccountClient.port(container["direct_port"]),
+              let port = UInt16(exactly: portNumber) else {
+            throw AccountError.message("直连签票缺少有效端口")
+        }
+        // 服务端在通配监听且没有回退主机时会把 direct_host 留空：用 API 主机兜底。
+        var host = AccountClient.string(container["direct_host"]) ?? ""
+        if host.isEmpty { host = base.host ?? "" }
+        guard !host.isEmpty else {
+            throw AccountError.message("直连签票缺少主机名")
+        }
+        let expires = AccountClient.port(container["expires_in"]).map { Int($0) }
+        return DirectTicket(ticket: ticket,
+                            host: host,
+                            port: port,
+                            certSha256: fingerprint,
+                            serviceName: serviceName,
+                            expiresIn: expires)
     }
 
     // MARK: Transport

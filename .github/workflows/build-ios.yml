@@ -143,6 +143,44 @@ jobs:
           brew install xcodegen
           xcodegen --version
 
+      # P4：App 要内嵌 P2P 直连内核（Go 静态 XCFramework），所以 IPA job 在
+      # xcodegen 之前自己产一次 XtunDirect.xcframework。和独立的
+      # build-go-xcframework job 使用同一套 qtun-go/ 源码与 gomobile 版本。
+      - name: Set up Go (direct kernel)
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: qtun-go/go.sum
+
+      - name: Install gomobile (direct kernel)
+        run: |
+          go install golang.org/x/mobile/cmd/gomobile@v0.0.0-20261202152028-1141fba19917
+          go install golang.org/x/mobile/cmd/gobind@v0.0.0-20261202152028-1141fba19917
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          gomobile version
+
+      - name: Build XtunDirect.xcframework (direct kernel)
+        run: |
+          set -o pipefail
+          mkdir -p ci-logs build-xcframework
+          ( cd qtun-go && gomobile bind -v -target=ios -prefix XtunDirect \
+              -o ../build-xcframework/XtunDirect.xcframework ./mobile/xtundirect ) 2>&1 \
+            | tee ci-logs/go-xcframework.log
+          status=${PIPESTATUS[0]}
+          find build-xcframework -maxdepth 4 -type f | head -40 || true
+          if [ "$status" -ne 0 ]; then
+            echo "=== go xcframework build failed ==="
+            tail -80 ci-logs/go-xcframework.log || true
+          fi
+          exit "$status"
+
+      - name: Dump generated headers (direct kernel)
+        run: |
+          for h in $(find build-xcframework -name '*.h' | head -2); do
+            echo "=== $h"
+            grep -nE 'FOUNDATION_EXPORT|Xtun|XtunDirect' "$h" | head -40 || true
+          done
+
       - name: Generate Xcode project
         run: |
           # --spec is explicit so this works even if the working directory
@@ -196,6 +234,22 @@ jobs:
       # and custom ::error:: annotations are dropped for this kind of failure.
       # A branch is public on a public repository, so the log lands somewhere
       # any future reader can actually open.
+      - name: Publish the failing Go log to the go-logs branch
+        if: failure()
+        run: |
+          set -euo pipefail
+          LOG=ci-logs/go-xcframework.log
+          [ -f "$LOG" ] || { echo "no go log to publish"; exit 0; }
+          tail -600 "$LOG" > /tmp/go-xcframework-tail.log
+          git config user.name  "ci-bot"
+          git config user.email "ci-bot@users.noreply.github.com"
+          git checkout --orphan go-logs-tmp 2>/dev/null || git checkout go-logs-tmp
+          git rm -rf . --quiet 2>/dev/null || true
+          cp /tmp/go-xcframework-tail.log go-xcframework.log
+          git add -f go-xcframework.log
+          git commit -m "ci: go xcframework log for $GITHUB_SHA"
+          git push --force origin HEAD:go-logs
+
       - name: Publish the failing log to the ci-logs branch
         if: failure()
         run: |

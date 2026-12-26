@@ -39,6 +39,14 @@ targets:
       - path: XLinkRemote
         excludes:
           - "Info.plist"
+    # P4：Go 直连内核（gomobile 静态 XCFramework）。CI 在 xcodegen 之前构建
+    # build-xcframework/XtunDirect.xcframework；本地没有该目录时也会报错——
+    # 本地开发可先跑 CI 的 Build XtunDirect.xcframework 步骤，或临时删掉本依赖
+    # 以纯中继方式调试（XtunDirectKernel.isLinked 会退化到不支持直连）。
+    # 静态库不嵌入 Frameworks 目录，只做链接。
+    dependencies:
+      - framework: build-xcframework/XtunDirect.xcframework
+        embed: false
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.xlinkremote

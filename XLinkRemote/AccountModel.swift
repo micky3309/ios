@@ -10,6 +10,18 @@ struct XtunRoute: Equatable {
     let certSha256: String
 }
 
+/// P2P direct route for the embedded Go kernel. Carries a single-use ticket
+/// (never logged or persisted) plus the server fingerprint to pin.
+struct DirectRoute: Equatable {
+    let serverHost: String
+    let serverPort: UInt16
+    let serverFP: String
+    let ticket: String
+    let serviceId: UInt32
+    let serviceName: String
+    let deviceId: String
+}
+
 /// A concrete connection the shell has resolved and wants ContentView to start:
 /// either a direct host/port or a local loopback port served by XtunTunnel.
 struct DirectConnectRequest: Equatable {
@@ -20,6 +32,9 @@ struct DirectConnectRequest: Equatable {
     let origin: String
     /// Non-nil when the target is reachable only through an XTun gateway.
     let tunnel: XtunRoute?
+    /// Non-nil when the panel signed a direct ticket; the shell tries P2P first
+    /// and falls back to `tunnel` when the kernel reports failure or timeout.
+    var direct: DirectRoute? = nil
 }
 
 /// Account state for the pre-connect shell: who is signed in, what devices the
@@ -239,12 +254,22 @@ final class AccountModel: ObservableObject {
             guard !cert.isEmpty else {
                 throw AccountError.noDirectRoute(service: service.label, gateway: gatewayHost)
             }
+            // Best-effort P2P ticket (dual track with the relay probe above).
+            // Any failure here just means "no direct attempt": XtunTunnel still
+            // has the gateway route.
+            var direct: DirectRoute?
+            if let serviceID = service.serviceId.flatMap({ UInt32($0) }), serviceID > 0 {
+                direct = await directRoute(deviceId: device.id,
+                                           serviceName: serviceName,
+                                           serviceId: serviceID)
+            }
             return DirectConnectRequest(
                 host: "127.0.0.1", port: 0, code: code,
                 origin: "\(device.displayName) · \(service.label) · 一键穿透",
                 tunnel: XtunRoute(deviceId: device.id, serviceName: serviceName,
                                   gatewayHost: gatewayHost, gatewayPort: gatewayPort,
-                                  certSha256: cert))
+                                  certSha256: cert),
+                direct: direct)
         } catch AccountError.unauthorized {
             throw AccountError.unauthorized
         } catch {
@@ -279,6 +304,35 @@ final class AccountModel: ObservableObject {
             self.client = client
             persistTokens()
             throw error
+        }
+    }
+
+    /// Best-effort single-use direct (P2P) ticket. Returns nil on older panels
+    /// (404), when direct mode is off (503), or when the target PC is offline
+    /// (409): the caller then keeps using the QTGW relay only. The ticket is
+    /// short-lived and never persisted or logged.
+    private func directRoute(deviceId: String, serviceName: String, serviceId: UInt32) async -> DirectRoute? {
+        guard isSignedIn, var client else { return nil }
+        do {
+            let ticket = try await client.directTicket(deviceId: deviceId, serviceName: serviceName)
+            self.client = client
+            persistTokens()
+            return DirectRoute(serverHost: ticket.host,
+                               serverPort: ticket.port,
+                               serverFP: ticket.certSha256,
+                               ticket: ticket.ticket,
+                               serviceId: serviceId,
+                               serviceName: serviceName,
+                               deviceId: deviceId)
+        } catch AccountError.unauthorized {
+            self.client = client
+            persistTokens()
+            await signOut()
+            return nil
+        } catch {
+            self.client = client
+            persistTokens()
+            return nil
         }
     }
 
