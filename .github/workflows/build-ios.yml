@@ -328,7 +328,16 @@ jobs:
           sha256sum ipa.ipa >> BUILD.txt
           git add -f ipa.ipa BUILD.txt
           git commit -m "ipa: unsigned build of $GITHUB_SHA"
-          git push --force origin HEAD:ipa
+          # 2026-12-26 run 51924179620: 构建/打包/校验全成功，但这一步的 push 偶发
+          # 网络失败，IPA 没发布（日志不可读，无 token 无法重跑单 job）。加重试，
+          # 避免一次瞬时抖动就要重新排 10 分钟的 macOS 队列。
+          ok=0
+          for attempt in 1 2 3; do
+            if git push --force origin HEAD:ipa; then ok=1; break; fi
+            echo "ipa push attempt $attempt failed, retrying..."
+            sleep $((attempt * 10))
+          done
+          [ "$ok" = 1 ]
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
