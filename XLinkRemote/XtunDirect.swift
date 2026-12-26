@@ -6,8 +6,8 @@ import XtunDirect
 
 /// 直连内核回传的状态，对应 Go `directclient.Status` 的 JSON。
 ///
-/// 注意：结构体不能叫 `XtunDirectStatus` —— 那会遮蔽 gomobile 生成的同名 C 函数
-/// `XtunDirectStatus()`。
+/// 注意：gomobile 生成的 C 符号是 `XtunDirectXtundirectStart/Status/Stop`（`-prefix` + 包名标题），
+/// 结构体命名为 `DirectKernelStatus` 以避免任何遮蔽。
 struct DirectKernelStatus: Decodable, Equatable {
     var ok: Bool = false
     var running: Bool = false
@@ -85,7 +85,7 @@ enum XtunDirectKernel {
     static func start(configJSON: String) -> DirectKernelStatus {
         let raw: String
         #if canImport(XtunDirect)
-        raw = XtunDirectStart(configJSON) ?? ""
+        raw = XtunDirectXtundirectStart(configJSON)
         #else
         raw = unsupportedJSON
         #endif
@@ -100,7 +100,7 @@ enum XtunDirectKernel {
     static func status() -> DirectKernelStatus {
         let raw: String
         #if canImport(XtunDirect)
-        raw = XtunDirectStatus() ?? ""
+        raw = XtunDirectXtundirectStatus()
         #else
         raw = unsupportedJSON
         #endif
@@ -114,7 +114,7 @@ enum XtunDirectKernel {
     /// 停止直连内核（幂等）。关本机端口并清掉所有会话。
     static func stop() {
         #if canImport(XtunDirect)
-        XtunDirectStop()
+        XtunDirectXtundirectStop()
         #endif
     }
 
