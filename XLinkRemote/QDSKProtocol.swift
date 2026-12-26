@@ -234,9 +234,9 @@ enum QDSK {
 /// `HelloPayload`: the host's answer to a good client hello.
 ///
 /// `codec` is the only field with a correctness consequence: 0 is H.264 and 1
-/// is HEVC. The decoder here is H.264-only, so a host streaming HEVC cannot be
-/// decoded and has to be refused with a real message rather than a black
-/// screen that looks like a network fault.
+/// is HEVC. The decoder supports both (HEVC parameter sets are VPS/SPS/PPS in
+/// HEVC NAL numbering); a host reporting any other codec is refused with a
+/// real message rather than a black screen that looks like a network fault.
 struct QDSKHelloInfo: Equatable {
 
     static let codecH264: UInt16 = 0
@@ -250,6 +250,12 @@ struct QDSKHelloInfo: Equatable {
 
     var isH264: Bool {
         return codec == QDSKHelloInfo.codecH264
+    }
+
+    /// True for the two codecs `QDSKVideoDecoder` can build a format
+    /// description for: H.264 (SPS/PPS) and HEVC (VPS/SPS/PPS).
+    var isSupportedCodec: Bool {
+        return codec == QDSKHelloInfo.codecH264 || codec == QDSKHelloInfo.codecHEVC
     }
 
     var codecName: String {

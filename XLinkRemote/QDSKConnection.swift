@@ -192,6 +192,10 @@ final class QDSKConnection: QDSKChannel {
     private var decoder: QDSKVideoDecoder?
     private var streamWidth = 0
     private var streamHeight = 0
+    /// Video codec announced by the last FT_HELLO (0 = H.264, 1 = HEVC). The
+    /// decoder needs it to pick the parameter-set numbering; it is only
+    /// written on the network queue before any FT_VIDEO is dispatched.
+    private var streamCodec: UInt16 = QDSKHelloInfo.codecH264
 
     /// Video frames are handed to the decoder here rather than on the main
     /// queue; only the finished `CGImage` crosses over.
@@ -705,13 +709,14 @@ final class QDSKConnection: QDSKChannel {
             DispatchQueue.main.async { [weak self] in
                 self?.onDesktopSize?(width, height)
             }
-            guard info.isH264 else {
-                // Refusing here is the honest outcome: this target has no HEVC
-                // decoder, and a silently black screen would be blamed on the
-                // network.
-                fail("被控端正在发送 \(info.codecName)，本客户端只支持 H.264")
+            guard info.isSupportedCodec else {
+                // Refusing here is the honest outcome: the decoder cannot
+                // build a format description for an unknown codec, and a
+                // silently black screen would be blamed on the network.
+                fail("被控端正在发送 \(info.codecName)，本客户端只支持 H.264 / HEVC")
                 return
             }
+            streamCodec = info.codec
             setConnected(true)
             setCapabilityState(capabilityState)   // re-evaluate now that we are up
             report(state: .connected, log: "已连接")
@@ -830,6 +835,7 @@ final class QDSKConnection: QDSKChannel {
         // frame and blocking the receive loop on it would stall input replies.
         decodeQueue.async { [weak self] in
             guard let self = self else { return }
+            let codec = self.streamCodec
             // Created on demand rather than only in `connect`: a viewport change
             // drops the decoder (its format description no longer matches), and
             // without this the next frame would find `nil` and return, leaving the
@@ -846,7 +852,7 @@ final class QDSKConnection: QDSKChannel {
                 self.decoder = decoder
             }
             guard let decoder = self.decoder else { return }
-            if let image = decoder.decode(body, isKeyframe: isKeyframe) {
+            if let image = decoder.decode(body, isKeyframe: isKeyframe, codec: codec) {
                 DispatchQueue.main.async { [weak self] in
                     self?.onFrame?(image)
                 }
@@ -1463,6 +1469,9 @@ final class QDSKVideoDecoder {
 
     private var session: VTDecompressionSession?
     private var formatDescription: CMVideoFormatDescription?
+    /// Codec of the stream this decoder was built for (0 = H.264, 1 = HEVC),
+    /// used for parameter-set scanning and diagnostics wording.
+    private var codec: UInt16 = QDSKHelloInfo.codecH264
     /// Frames decoded so far, exposed for the diagnostics line.
     private(set) var decodedCount: UInt64 = 0
     /// Failed frames in a row; cleared by any picture that comes through.
@@ -1478,13 +1487,17 @@ final class QDSKVideoDecoder {
 
     /// Decodes `annexB` and returns a finished image, or nil when the frame
     /// carried no picture (a parameter-set-only keyframe) or could not decode.
-    func decode(_ annexB: Data, isKeyframe: Bool) -> CGImage? {
+    func decode(_ annexB: Data,
+                isKeyframe: Bool,
+                codec: UInt16 = QDSKHelloInfo.codecH264) -> CGImage? {
         if formatDescription == nil {
-            guard isKeyframe, let description = Self.makeFormatDescription(from: annexB) else {
+            guard isKeyframe,
+                  let description = Self.makeFormatDescription(from: annexB, codec: codec) else {
                 // Nothing decodable yet. Dropping is correct: feeding a delta
                 // frame to a session that does not exist would just fail.
                 return nil
             }
+            self.codec = codec
             formatDescription = description
             guard makeSession(description) else { return nil }
         }
@@ -1585,12 +1598,13 @@ final class QDSKVideoDecoder {
     /// instead of staying black until the user reconnects.
     private func noteDecodeFailure(_ status: OSStatus) {
         consecutiveFailures += 1
+        let name = codec == QDSKHelloInfo.codecHEVC ? "HEVC" : "H.264"
         if consecutiveFailures == 1 || consecutiveFailures % 30 == 0 {
-            log?("H.264 解码失败 status=\(status)，连续 \(consecutiveFailures) 帧")
+            log?("\(name) 解码失败 status=\(status)，连续 \(consecutiveFailures) 帧")
         }
         guard consecutiveFailures >= Self.maxConsecutiveFailures else { return }
         consecutiveFailures = 0
-        log?("H.264 连续 \(Self.maxConsecutiveFailures) 帧解码失败，丢弃解码器等下一个 IDR")
+        log?("\(name) 连续 \(Self.maxConsecutiveFailures) 帧解码失败，丢弃解码器等下一个 IDR")
         onGiveUp?()
     }
 
@@ -1677,20 +1691,26 @@ final class QDSKVideoDecoder {
 
     // MARK: Parameter sets
 
-    /// Scans an Annex-B access unit for SPS (type 7) and PPS (type 8) and builds
-    /// a format description from them.
+    /// Scans an Annex-B access unit for the codec's parameter sets and builds
+    /// a format description from them: SPS (7) + PPS (8) for H.264, or
+    /// VPS (32) + SPS (33) + PPS (34) for HEVC.
     ///
     /// The host sends both in-band with every keyframe, so no out-of-band
     /// configuration is needed. Returns nil when either is missing — a keyframe
     /// without parameter sets cannot start a decoder.
-    static func makeFormatDescription(from annexB: Data) -> CMVideoFormatDescription? {
+    static func makeFormatDescription(from annexB: Data,
+                                      codec: UInt16 = QDSKHelloInfo.codecH264) -> CMVideoFormatDescription? {
+        let isHEVC = codec == QDSKHelloInfo.codecHEVC
+        let types: [UInt8] = isHEVC ? [32, 33, 34] : [7, 8]
         var parameterSets: [[UInt8]] = []
-        for type in [UInt8(7), UInt8(8)] {
-            if let set = findNALUnit(type: type, in: annexB) {
+        for type in types {
+            let set = isHEVC ? findHEVCNALUnit(type: type, in: annexB)
+                             : findNALUnit(type: type, in: annexB)
+            if let set = set {
                 parameterSets.append(set)
             }
         }
-        guard parameterSets.count == 2 else { return nil }
+        guard parameterSets.count == types.count else { return nil }
 
         // The pointers handed to VideoToolbox must stay valid for the whole
         // call, so the sets are copied into ONE flat allocation and sliced
@@ -1715,17 +1735,26 @@ final class QDSKVideoDecoder {
             cursor += set.count
         }
 
-        // `CMVideoFormatDescriptionCreateFromH264ParameterSets` only reads the
-        // parameter sets, so hand it immutable views of `flat`. Converting once
+        // The CMVideoFormatDescriptionCreate* calls only read the parameter
+        // sets, so hand them immutable views of `flat`. Converting once
         // outside the `map` keeps the per-element closure a plain pointer
         // addition instead of a fresh `UnsafePointer` rebind on every iteration.
         let readOnlyBase = UnsafePointer<UInt8>(flat)
         var pointers: [UnsafePointer<UInt8>] = offsets.map { readOnlyBase.advanced(by: $0) }
 
         var description: CMVideoFormatDescription?
-        let status = pointers.withUnsafeMutableBufferPointer { pointerBuffer in
+        let status: OSStatus = pointers.withUnsafeMutableBufferPointer { pointerBuffer in
             sizes.withUnsafeBufferPointer { sizeBuffer in
-                CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                if isHEVC {
+                    return CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                        allocator: kCFAllocatorDefault,
+                        parameterSetCount: pointerBuffer.count,
+                        parameterSetPointers: pointerBuffer.baseAddress!,
+                        parameterSetSizes: sizeBuffer.baseAddress!,
+                        nalUnitHeaderLength: 4,
+                        formatDescriptionOut: &description)
+                }
+                return CMVideoFormatDescriptionCreateFromH264ParameterSets(
                     allocator: kCFAllocatorDefault,
                     parameterSetCount: pointerBuffer.count,
                     parameterSetPointers: pointerBuffer.baseAddress!,
@@ -1763,6 +1792,49 @@ final class QDSKVideoDecoder {
             let nalType = bytes[nalStart] & 0x1F
             if nalType == type {
                 // The unit runs to the next start code, or to the end.
+                var end = bytes.count
+                var scan = nalStart + 1
+                while scan + 2 < bytes.count {
+                    if bytes[scan] == 0, bytes[scan + 1] == 0,
+                       bytes[scan + 2] == 1 || (bytes[scan + 2] == 0
+                                                && scan + 3 < bytes.count
+                                                && bytes[scan + 3] == 1) {
+                        end = scan
+                        break
+                    }
+                    scan += 1
+                }
+                return Array(bytes[nalStart..<end])
+            }
+            index = nalStart
+        }
+        return nil
+    }
+
+    /// Finds one HEVC NAL unit of `type` (32 VPS, 33 SPS, 34 PPS) in an
+    /// Annex-B buffer. HEVC encodes `nal_unit_type` in bits 1–6 of the first
+    /// header byte (`forbidden_zero_bit(1) | nal_unit_type(6) | ...`), unlike
+    /// H.264's low 5 bits, so this cannot reuse `findNALUnit`.
+    static func findHEVCNALUnit(type: UInt8, in data: Data) -> [UInt8]? {
+        let bytes = [UInt8](data)
+        var index = 0
+        while index + 3 < bytes.count {
+            var headerLength = 0
+            if bytes[index] == 0, bytes[index + 1] == 0, bytes[index + 2] == 1 {
+                headerLength = 3
+            } else if index + 4 < bytes.count,
+                      bytes[index] == 0, bytes[index + 1] == 0,
+                      bytes[index + 2] == 0, bytes[index + 3] == 1 {
+                headerLength = 4
+            }
+            guard headerLength > 0 else {
+                index += 1
+                continue
+            }
+            let nalStart = index + headerLength
+            guard nalStart < bytes.count else { return nil }
+            let nalType = (bytes[nalStart] >> 1) & 0x3F
+            if nalType == type {
                 var end = bytes.count
                 var scan = nalStart + 1
                 while scan + 2 < bytes.count {
