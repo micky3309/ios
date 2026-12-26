@@ -80,6 +80,9 @@ final class FramebufferView: UIView {
     /// made for thread safety.
     var framebufferImage: CGImage? {
         didSet {
+            // A body pass or a re-attach replay would otherwise re-push the same
+            // immutable frame and recompute the image rect for nothing.
+            guard framebufferImage !== oldValue else { return }
             imageLayer.contents = framebufferImage
             updateImageRect()
         }

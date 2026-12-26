@@ -45,7 +45,8 @@ struct ContentView: View {
     @State private var hostDrawsCursor = false
     @State private var connectionState: RFBConnectionState = .idle
     @State private var logLines: [String] = []
-    @State private var frameImage: CGImage?
+    /// Carries frames to the view outside SwiftUI state: see `FrameRelay`.
+    @StateObject private var frameRelay = FrameRelay()
     @State private var framebufferSize = CGSize.zero
     @State private var clipboardMessage: String?
 
@@ -204,7 +205,7 @@ struct ContentView: View {
         // gone -- connection state is now an 8pt dot in the corner, which is all
         // the remote screen needs once it is actually showing pixels.
         FramebufferRepresentable(
-            image: frameImage,
+            frameRelay: frameRelay,
             framebufferSize: framebufferSize,
             twoFingerTapIsRightClick: settings.twoFingerTapIsRightClick,
             touchpadMode: settings.touchpadMode,
@@ -337,7 +338,7 @@ struct ContentView: View {
                 // Leaving the remote screen: drop the last frame so the next
                 // session never briefly shows a stale desktop, and stop the
                 // panel's 连接时间 clock.
-                self.frameImage = nil
+                self.frameRelay.clear()
                 self.framebufferSize = .zero
                 self.connectedAt = nil
                 self.stats = RFBStats()
@@ -361,10 +362,9 @@ struct ContentView: View {
         }
 
         connection.onFrame = { [self] image in
-            // Straight to the layer. The CGImage is immutable and was copied on
-            // the network queue, so handing it to the view is safe.
-            self.frameImage = image
-            RemoteFrameHub.shared.update(image: image)
+            // Straight to the layer, without a SwiftUI body pass per frame.
+            // The CGImage is immutable and `onFrame` lands on the main thread.
+            self.frameRelay.update(image)
         }
 
         connection.onDesktopSize = { [self] width, height in
@@ -411,7 +411,7 @@ struct ContentView: View {
             if !request.code.isEmpty { settings.password = request.code }
             connectedHost = request.origin
             connectedAt = nil
-            frameImage = nil
+            frameRelay.clear()
             framebufferSize = .zero
             qdskStats = QDSKStats()
             logLines.removeAll()
@@ -580,8 +580,7 @@ struct ContentView: View {
         // Freeze the protocol now. The picker stays editable, and a live session
         // must not change dialect underneath itself.
         activeProtocol = settings.remoteProtocol
-        frameImage = nil
-        RemoteFrameHub.shared.clear()
+        frameRelay.clear()
         framebufferSize = .zero
 
         switch activeProtocol {
@@ -658,7 +657,7 @@ struct ContentView: View {
                 // 注意：这里不能再调 stopTunnel()——disconnect() 是异步回报 .idle 的，
                 // 在显式重连/回退时它会把刚建立的新隧道（或新直连内核）误停掉。
                 // 显式断开路径（stopConnection / connectDirect）自己会调用 stopTunnel()。
-                self.frameImage = nil
+                self.frameRelay.clear()
                 self.framebufferSize = .zero
                 self.connectedAt = nil
                 self.qdskStats = QDSKStats()
@@ -676,8 +675,7 @@ struct ContentView: View {
         }
 
         channel.onFrame = { [self] image in
-            self.frameImage = image
-            RemoteFrameHub.shared.update(image: image)
+            self.frameRelay.update(image)
         }
 
         channel.onDesktopSize = { [self] width, height in
@@ -703,8 +701,7 @@ struct ContentView: View {
         stopTunnel()
         connectionState = .idle
         qdskState = .idle
-        frameImage = nil
-        RemoteFrameHub.shared.clear()
+        frameRelay.clear()
         framebufferSize = .zero
         connectedAt = nil
         stats = RFBStats()
@@ -796,12 +793,13 @@ private extension QDSKConnectionState {
 
 /// Wraps `FramebufferView` so SwiftUI can host it.
 ///
-/// `updateUIView` is called on every SwiftUI body pass, which here is once per
-/// received frame. It only assigns properties, all of which are cheap
-/// comparisons, so a 9 fps stream stays well inside budget.
+/// `updateUIView` runs on SwiftUI body passes only (state, settings, panels,
+/// telemetry). Video frames bypass it: `FrameRelay` hands each new `CGImage`
+/// to the view's layer on the main thread, so a 60 fps stream no longer
+/// rebuilds this struct or re-assigns its properties sixty times a second.
 private struct FramebufferRepresentable: UIViewRepresentable {
 
-    var image: CGImage?
+    let frameRelay: FrameRelay
     var framebufferSize: CGSize
     var twoFingerTapIsRightClick: Bool
     /// 触控板模式: a finger moves a cursor instead of clicking where it lands.
@@ -862,6 +860,7 @@ private struct FramebufferRepresentable: UIViewRepresentable {
         view.onKeyboardVisibilityChanged = { [self] visible in
             self.onSoftwareKeyboardVisibilityChanged(visible)
         }
+        frameRelay.attach(view)
         return view
     }
 
@@ -957,9 +956,10 @@ private struct FramebufferRepresentable: UIViewRepresentable {
         if uiView.framebufferSize != framebufferSize {
             uiView.framebufferSize = framebufferSize
         }
-        if let image = image {
-            uiView.framebufferImage = image
-        }
+        // Replay the latest frame (or nil after a disconnect). Attaching is
+        // idempotent: frames themselves now reach the view through `FrameRelay`
+        // instead of through a body pass.
+        frameRelay.attach(uiView)
         // A hardware keyboard only works while the view is first responder, and
         // SwiftUI can steal focus on a body pass. Skipped while the software
         // keyboard owns focus: taking first responder back would dismiss it on
