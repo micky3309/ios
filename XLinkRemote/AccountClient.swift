@@ -245,6 +245,12 @@ struct AccountClient {
     var serverURL: URL { base }
     var currentAccessToken: String? { accessToken }
     var currentRefreshToken: String? { refreshToken }
+    /// Called on the thread doing the refresh as soon as a rotation succeeds.
+    /// Persisting here keeps the newly issued token pair from being lost if the
+    /// app is killed (or the surrounding call fails) before the owner writes
+    /// its copy back — losing a rotated refresh token would leave only the
+    /// revoked one, and replaying that trips the server's reuse protection.
+    var onTokensRotated: ((String?, String?) -> Void)?
 
     /// `URL.appendingPathComponent` percent-encodes the slashes in "/api/v1/x"
     /// on some Foundation versions, so the path is joined by hand.
@@ -341,12 +347,22 @@ struct AccountClient {
         guard let token = refreshToken, !token.isEmpty else {
             throw AccountError.unauthorized
         }
-        let (json, _) = try await send(
-            path: "/api/v1/accounts/refresh",
-            method: "POST",
-            body: ["refresh_token": token],
-            authorized: false,
-            allowRefresh: false)
+        let json: Any
+        do {
+            let result = try await send(
+                path: "/api/v1/accounts/refresh",
+                method: "POST",
+                body: ["refresh_token": token],
+                authorized: false,
+                allowRefresh: false)
+            json = result.0
+        } catch AccountError.badCredentials {
+            // The refresh endpoint answers 401 when the token is expired,
+            // already rotated, or flagged as reused. None of those recover by
+            // retrying — surface it as "session expired" so callers sign out
+            // to the login screen instead of showing a raw server message.
+            throw AccountError.unauthorized
+        }
         guard let payload = AccountClient.dictionary(json) else {
             throw AccountError.decoding("刷新响应不是对象")
         }
@@ -359,6 +375,7 @@ struct AccountClient {
         if let next = AccountClient.string(container["refresh_token"]) {
             refreshToken = next
         }
+        onTokensRotated?(accessToken, refreshToken)
     }
 
     mutating func logout() async throws {
