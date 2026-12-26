@@ -474,3 +474,105 @@ final class KeyboardFloatButton: UIView, FloatingControlView {
         alpha = Self.idleAlpha
     }
 }
+
+// MARK: - 滑动控视角悬浮按钮
+
+/// 可拖动的小半透明按钮：轻点开关「滑动控视角」，拖动调整位置。
+/// 开启时按钮底色点亮（蓝色），关闭时恢复半透明黑底，一眼能看出当前状态。
+final class LookFloatButton: UIView, FloatingControlView {
+
+    static let size: CGFloat = 44
+    var onTap: (() -> Void)?
+    var onDragEnded: ((LookFloatButton) -> Void)?
+
+    /// 与 `FramebufferView.lookOnDrag` 同步：true 时发送的是相对位移（转视角）。
+    var isOn: Bool = false {
+        didSet {
+            guard isOn != oldValue else { return }
+            updateAppearance()
+        }
+    }
+
+    private let iconView = UIImageView(image: UIImage(systemName: "viewfinder"))
+    private var dragging = false
+    private var touchStart: CGPoint = .zero
+    private var centerStart: CGPoint = .zero
+    private let dragSlop: CGFloat = 8
+    private static let idleAlpha: CGFloat = 0.55
+    private static let pressedAlpha: CGFloat = 0.85
+
+    init() {
+        super.init(frame: CGRect(x: 0, y: 0, width: Self.size, height: Self.size))
+        layer.cornerRadius = Self.size / 2
+        layer.borderWidth = 0.5
+        alpha = Self.idleAlpha
+        isMultipleTouchEnabled = false
+        iconView.tintColor = UIColor.white
+        iconView.contentMode = .center
+        iconView.isUserInteractionEnabled = false
+        addSubview(iconView)
+        updateAppearance()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func updateAppearance() {
+        if isOn {
+            backgroundColor = UIColor.systemBlue.withAlphaComponent(0.72)
+            layer.borderColor = UIColor.white.withAlphaComponent(0.9).cgColor
+            layer.borderWidth = 1
+        } else {
+            backgroundColor = UIColor.black.withAlphaComponent(0.35)
+            layer.borderColor = UIColor.white.withAlphaComponent(0.55).cgColor
+            layer.borderWidth = 0.5
+        }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        iconView.frame = bounds
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let touch = touches.first else { return }
+        dragging = false
+        touchStart = touch.location(in: superview)
+        centerStart = center
+        alpha = Self.pressedAlpha
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let touch = touches.first, let parent = superview else { return }
+        let location = touch.location(in: parent)
+        if !dragging {
+            let dx = location.x - touchStart.x
+            let dy = location.y - touchStart.y
+            guard (dx * dx + dy * dy).squareRoot() > dragSlop else { return }
+            dragging = true
+        }
+        let half = bounds.width / 2
+        let margin: CGFloat = 4
+        center = CGPoint(
+            x: min(max(centerStart.x + (location.x - touchStart.x), half + margin),
+                   max(half + margin, parent.bounds.width - half - margin)),
+            y: min(max(centerStart.y + (location.y - touchStart.y), half + margin),
+                   max(half + margin, parent.bounds.height - half - margin)))
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        alpha = Self.idleAlpha
+        if dragging {
+            dragging = false
+            onDragEnded?(self)
+        } else {
+            onTap?()
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        dragging = false
+        alpha = Self.idleAlpha
+    }
+}

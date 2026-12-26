@@ -228,7 +228,9 @@ struct ContentView: View {
             showVirtualJoystick: settings.showVirtualJoystick,
             showVirtualKeys: settings.showVirtualKeys,
             showKeyboardFloatButton: settings.showKeyboardFloatButton,
-            virtualProfile: settings.activeVirtualProfile)
+            virtualProfile: settings.activeVirtualProfile,
+            showLookFloatButton: settings.lookOnDragButton,
+            onLookButtonToggle: { settings.lookOnDrag.toggle() })
             .ignoresSafeArea()
             .overlay(alignment: .topLeading) {
                 // Deliberately stateless-looking: a small dot, no text, no hit
@@ -251,7 +253,9 @@ struct ContentView: View {
                 // remote picture loses no pixels to the new entries; they only
                 // exist while the stack is open. See `RemoteMenu` for why the
                 // stack grows upward in a column.
-                RemoteMenu(destination: $destination, isKeyboardVisible: $isKeyboardVisible)
+                RemoteMenu(destination: $destination,
+                           isKeyboardVisible: $isKeyboardVisible,
+                           settings: $settings)
             }
             .overlay(alignment: .bottom) {
                 if let message = clipboardMessage {
@@ -844,6 +848,10 @@ private struct FramebufferRepresentable: UIViewRepresentable {
     var showKeyboardFloatButton: Bool = true
     /// 当前启用的虚拟按键方案（布局编辑器用同一份定义）。
     var virtualProfile: VirtualControlProfile? = nil
+    /// 画面上的「滑动控视角」小按钮。
+    var showLookFloatButton: Bool = false
+    /// 轻点小按钮 → 翻转 lookOnDrag（由 ContentView 的 settings 承接落盘）。
+    var onLookButtonToggle: (() -> Void)? = nil
 
     func makeUIView(context: Context) -> FramebufferView {
         let view = FramebufferView(frame: .zero)
@@ -931,6 +939,8 @@ private struct FramebufferRepresentable: UIViewRepresentable {
         uiView.showVirtualJoystick = showVirtualJoystick
         uiView.showVirtualKeys = showVirtualKeys
         uiView.showKeyboardFloatButton = showKeyboardFloatButton
+        uiView.showLookFloatButton = showLookFloatButton
+        uiView.onLookButtonToggle = onLookButtonToggle
         uiView.virtualProfile = virtualProfile
         uiView.lookOnDrag = lookOnDrag
         uiView.lookSensitivity = lookSensitivity

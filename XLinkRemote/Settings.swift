@@ -210,6 +210,9 @@ struct AppSettings: Equatable {
     /// Let a one-finger drag turn the camera instead of dragging at the touch
     /// point. Only meaningful in `touchScreen` mode.
     var lookOnDrag: Bool
+    /// 画面上的「滑动控视角」小按钮是否显示。开启后出现一个可拖动的小圆钮，
+    /// 轻点即可开关 `lookOnDrag`（与「操控」页的开关同步）。
+    var lookOnDragButton: Bool
     /// Multiplier applied to finger travel while `lookOnDrag` is turning a view.
     /// Games differ wildly in sensitivity, so this has to be adjustable.
     var lookSensitivity: Double
@@ -271,10 +274,11 @@ struct AppSettings: Equatable {
                            remoteProtocol: .qdsk,
                            twoFingerTapIsRightClick: true,
                            syncClipboardFromHost: true,
-                           displayScaling: .fit,
-                           mouseMode: .touchScreen,
-                           lookOnDrag: false,
-                           lookSensitivity: 1.0,
+                            displayScaling: .fit,
+                            mouseMode: .touchScreen,
+                            lookOnDrag: false,
+                            lookOnDragButton: false,
+                            lookSensitivity: 1.0,
                            trackpadSensitivity: 1.0,
                            pointerScale: 1.0,
                            darkPointer: false,
@@ -313,6 +317,7 @@ enum SettingsStore {
     private static let mouseModeKey = "xlink.mouseMode"
     private static let legacyTouchpadKey = "hud_touchpad"
     private static let lookOnDragKey = "xlink.lookOnDrag"
+    private static let lookOnDragButtonKey = "xlink.lookOnDragButton"
     private static let lookSensitivityKey = "xlink.lookSensitivity"
     private static let trackpadSensitivityKey = "xlink.trackpadSensitivity"
     private static let pointerScaleKey = "xlink.pointerScale"
@@ -427,6 +432,9 @@ enum SettingsStore {
         if defaults.object(forKey: showKeyboardFloatButtonKey) != nil {
             settings.showKeyboardFloatButton = defaults.bool(forKey: showKeyboardFloatButtonKey)
         }
+        if defaults.object(forKey: lookOnDragButtonKey) != nil {
+            settings.lookOnDragButton = defaults.bool(forKey: lookOnDragButtonKey)
+        }
         // 一次性迁移（c43097e 及更早保存的方案没有鼠标左右键）：首次加载时给所有
         // 方案（即使被改过名）补上左/右键按钮；之后不再自动补，用户在编辑器里
         // 删掉鼠标按钮就保持删掉。用独立标记而不是靠方案名判断——旧做法每轮启动
@@ -484,6 +492,7 @@ enum SettingsStore {
         // silently reverting to absolute touch.
         defaults.set(settings.mouseMode == .trackpad, forKey: legacyTouchpadKey)
         defaults.set(settings.lookOnDrag, forKey: lookOnDragKey)
+        defaults.set(settings.lookOnDragButton, forKey: lookOnDragButtonKey)
         defaults.set(settings.lookSensitivity, forKey: lookSensitivityKey)
         defaults.set(settings.trackpadSensitivity, forKey: trackpadSensitivityKey)
         defaults.set(settings.pointerScale, forKey: pointerScaleKey)

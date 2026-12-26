@@ -91,8 +91,13 @@ struct RemoteMenu: View {
     /// its own state, and taps flip it.
     @Binding var isKeyboardVisible: Bool
 
+    /// 虚拟按键方案的读写入口：菜单里的「虚拟按键」行直接切换激活方案。
+    @Binding var settings: AppSettings
+
     /// Whether the stack is showing.
     @State private var isExpanded = false
+    /// 展开后是否显示方案列表。
+    @State private var showProfiles = false
     /// 菜单锚点相对默认位置（右 20 / 下 20）的偏移，可拖动并记住。
     @State private var anchorOffset: CGSize = .zero
     @State private var dragStartOffset: CGSize?
@@ -127,6 +132,11 @@ struct RemoteMenu: View {
                                 insertion: .move(edge: .bottom).combined(with: .opacity),
                                 removal: .opacity))
 
+                        profileSwitcher
+                            .transition(.asymmetric(
+                                insertion: .move(edge: .bottom).combined(with: .opacity),
+                                removal: .opacity))
+
                         ForEach(RemoteDestination.allCases) { item in
                             menuRow(item)
                                 // The transition belongs on the ROW, not on the
@@ -151,6 +161,9 @@ struct RemoteMenu: View {
                    alignment: .bottomTrailing)
             .onAppear { loadAnchorOffsetIfNeeded() }
             .animation(.spring(response: 0.32, dampingFraction: 0.82), value: isExpanded)
+            .onChange(of: isExpanded) { _, expanded in
+                if !expanded { showProfiles = false }
+            }
         }
         // No `allowsHitTesting` fiddling: the ZStack sizes itself to its
         // children, so collapsed it is exactly the 44 pt button and the touches
@@ -190,7 +203,9 @@ struct RemoteMenu: View {
     }
 
     private var anchorGesture: some Gesture {
-        DragGesture(minimumDistance: 0)
+        // 必须用 `.global`：`.offset` 平移的是视图本身，`.local` 坐标系会跟着视图
+        // 一起移动，导致位移只生效一半（手指与按钮越拖越脱节）并来回闪动。
+        DragGesture(minimumDistance: 0, coordinateSpace: .global)
             .onChanged { value in
                 if dragStartOffset == nil {
                     dragStartOffset = anchorOffset
@@ -251,6 +266,64 @@ struct RemoteMenu: View {
     }
 
     // MARK: Rows
+
+    /// 「虚拟按键」入口：与键盘/设置/电源/文件/终端并列，点开后直接列出所有方案。
+    private var profileSwitcher: some View {
+        VStack(alignment: .trailing, spacing: 8) {
+            if showProfiles {
+                ForEach(settings.virtualProfiles) { profile in
+                    let active = settings.activeVirtualProfileID == profile.id.uuidString
+                    Button {
+                        settings.activeVirtualProfileID = profile.id.uuidString
+                        showProfiles = false
+                        collapse()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Text(profile.name)
+                                .font(.subheadline.weight(active ? .semibold : .regular))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                            Image(systemName: active ? "largecircle.fill.circle" : "circle")
+                                .font(.system(size: 15))
+                                .foregroundStyle(active ? Color.accentColor : .white.opacity(0.7))
+                                .frame(width: 34, height: 34)
+                                .background(Circle().fill(Color.white.opacity(0.14)))
+                        }
+                        .modifier(MenuRowCapsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("切换到虚拟按键方案 \(profile.name)")
+                }
+            }
+            Button {
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                    showProfiles.toggle()
+                }
+            } label: {
+                HStack(spacing: 10) {
+                    VStack(alignment: .trailing, spacing: 1) {
+                        Text("虚拟按键")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                        Text("\(settings.activeVirtualProfile.name) · 点按切换方案")
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.65))
+                            .lineLimit(1)
+                    }
+
+                    Image(systemName: showProfiles ? "chevron.down" : "square.grid.2x2")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 34, height: 34)
+                        .background(Circle().fill(Color.white.opacity(0.14)))
+                }
+                .modifier(MenuRowCapsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("虚拟按键方案，当前 \(settings.activeVirtualProfile.name)")
+            .accessibilityHint("轻点展开或收起方案列表")
+        }
+    }
 
     private func menuRow(_ item: RemoteDestination) -> some View {
         Button {

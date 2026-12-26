@@ -150,7 +150,13 @@ final class FramebufferView: UIView {
     /// move) instead of pressing at the touch point. Only read in `touchScreen`
     /// mode -- in `trackpad` mode a drag already moves the cursor, which is the
     /// same thing the look mode is for.
-    var lookOnDrag: Bool = false
+    var lookOnDrag: Bool = false {
+        didSet {
+            guard lookOnDrag != oldValue else { return }
+            lookFloat.isOn = lookOnDrag
+            updateCursorLayer()
+        }
+    }
     /// True when the host reported `kCapCursorInFrame`: the system pointer is
     /// already composited into the video frames (DXGI display mode 3), so the
     /// local overlay arrow must stay hidden or two cursors show at once.
@@ -241,9 +247,14 @@ final class FramebufferView: UIView {
     private var keyButtons: [VirtualKeyButton] = []
     private var appliedVirtualProfile: VirtualControlProfile?
     private lazy var keyboardFloat = makeKeyboardFloat()
+    private lazy var lookFloat = makeLookFloat()
     private var controlsPositioned = false
     private var lastControlLayoutSize: CGSize = .zero
     private static let keyFloatKey = "xlink.keyFloatCenter"
+    private static let lookFloatKey = "xlink.lookFloatCenter"
+    /// 轻点「滑动控视角」小按钮的回调：由 SwiftUI 层翻转 settings.lookOnDrag
+    /// （落盘并回写 lookOnDrag），按钮自身只负责发出点击事件。
+    var onLookButtonToggle: (() -> Void)?
 
     /// 当前启用的虚拟按键方案（由 SwiftUI 包装层写入；nil 表示用默认方案）。
     /// 方案变化（换方案、编辑器里改位置/大小/按键/重命名）时重建悬浮控件。
@@ -275,6 +286,10 @@ final class FramebufferView: UIView {
     }
     var showKeyboardFloatButton: Bool = true {
         didSet { if showKeyboardFloatButton != oldValue { updateControlVisibility() } }
+    }
+    /// 画面上的「滑动控视角」悬浮按钮（开启 lookOnDrag 后才有意义）。
+    var showLookFloatButton: Bool = false {
+        didSet { if showLookFloatButton != oldValue { updateControlVisibility() } }
     }
 
     /// How the remote image is fitted into the view. Both modes use a single
@@ -1159,6 +1174,7 @@ final class FramebufferView: UIView {
         joystick?.isHidden = !showVirtualJoystick || hideVirtual
         for button in keyButtons { button.isHidden = !showVirtualKeys || hideVirtual }
         keyboardFloat.isHidden = !showKeyboardFloatButton
+        lookFloat.isHidden = !showLookFloatButton
         if !legacyPads { releasePads() }
         if !showVirtualJoystick || hideVirtual { joystick?.releaseAll() }
         if !showVirtualKeys || hideVirtual { for button in keyButtons { button.releaseIfHeld() } }
@@ -1210,11 +1226,33 @@ final class FramebufferView: UIView {
         let button = KeyboardFloatButton()
         button.onTap = { [weak self] in
             guard let self = self else { return }
-            self.setSoftwareKeyboardVisible(!self.isSoftwareKeyboardVisible)
+            // 不在视图里直接 toggle：先通知 SwiftUI 更新 isKeyboardVisible，
+            // 再由 updateUIView 幂等地调用 setSoftwareKeyboardVisible，
+            // 否则菜单里的「键盘/收起键盘」文案会和实际状态脱节。
+            let target = !self.isSoftwareKeyboardVisible
+            if let notify = self.onKeyboardVisibilityChanged {
+                notify(target)
+            } else {
+                self.setSoftwareKeyboardVisible(target)
+            }
         }
         button.onDragEnded = { button in
             UserDefaults.standard.set("\(Int(button.center.x)),\(Int(button.center.y))",
                                       forKey: FramebufferView.keyFloatKey)
+        }
+        addSubview(button)
+        return button
+    }
+
+    private func makeLookFloat() -> LookFloatButton {
+        let button = LookFloatButton()
+        button.isOn = lookOnDrag
+        button.onTap = { [weak self] in
+            self?.onLookButtonToggle?()
+        }
+        button.onDragEnded = { button in
+            UserDefaults.standard.set("\(Int(button.center.x)),\(Int(button.center.y))",
+                                      forKey: FramebufferView.lookFloatKey)
         }
         addSubview(button)
         return button
@@ -1237,6 +1275,14 @@ final class FramebufferView: UIView {
                 x: bounds.midX,
                 y: bounds.height - insets.bottom - 12 - kSize / 2)
             restoreControlPosition(keyboardFloat, key: Self.keyFloatKey)
+
+            // 滑动控视角按钮：默认叠在键盘悬浮钮正上方，底部居中。
+            let lSize = LookFloatButton.size
+            lookFloat.bounds = CGRect(x: 0, y: 0, width: lSize, height: lSize)
+            lookFloat.center = CGPoint(
+                x: bounds.midX,
+                y: bounds.height - insets.bottom - 12 - kSize - 8 - lSize / 2)
+            restoreControlPosition(lookFloat, key: Self.lookFloatKey)
 
             // 虚拟摇杆：按方案里的归一化中心与尺寸摆放。
             if let item = profile.joystick, let stick = joystick {
@@ -1262,6 +1308,7 @@ final class FramebufferView: UIView {
         }
         if let stick = joystick { clampControl(stick) }
         clampControl(keyboardFloat)
+        clampControl(lookFloat)
         for button in keyButtons { clampControl(button) }
     }
 

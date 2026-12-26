@@ -121,6 +121,8 @@ struct PreferencePanel: View {
     @State private var renamingProfile = false
     @State private var renameTargetID: UUID?
     @State private var renameDraft = ""
+    /// 自绘重命名弹窗的输入框焦点（系统 alert 里的 TextField 在 iPad 上不弹键盘）。
+    @FocusState private var renameFieldFocused: Bool
 
     /// 尺寸口径与安卓一致（dp 在 iOS 上按 pt 用）：面板最大 520、四边留 12；
     /// 可用宽 < 400 时顶部横条，否则左栏。
@@ -128,10 +130,10 @@ struct PreferencePanel: View {
         static let maxWidth: CGFloat = 520
         static let margin: CGFloat = 12
         static let narrowMax: CGFloat = 400
-        // 96：左栏原本 68pt，去掉 6pt×2 内边距与 7pt×2 项内边距后内容区只剩
-        // 42pt，放不下 18pt 图标 + 间距 + 两个汉字的标题，标题被压成省略号。
-        // 96pt 给标题留出完整宽度（"画面""控制"等再加粗也不折行）。
-        static let railWidth: CGFloat = 96
+        // 120：用户反馈 96pt 仍偏窄（按需求「设置菜单栏还可以宽一些」）。
+        // 去掉 6pt×2 内边距与 7pt×2 项内边距后内容区 94pt，18pt 图标 + 间距 +
+        // 四个汉字（"虚拟按键"）不再挤成省略号，点击区域也更宽裕。
+        static let railWidth: CGFloat = 120
         static let stripHeight: CGFloat = 44
         static let headerHeight: CGFloat = 44
         static let rowInset: CGFloat = 14
@@ -158,6 +160,12 @@ struct PreferencePanel: View {
                     .padding(.top, Metrics.margin + safeInsets.top)
                     .padding(.bottom, Metrics.margin + safeInsets.bottom)
                     .transition(.move(edge: .trailing).combined(with: .opacity))
+
+                if renamingProfile {
+                    renameDialog
+                        .transition(.opacity)
+                        .zIndex(10)
+                }
             }
         }
         .onAppear { page = .controls }
@@ -170,16 +178,6 @@ struct PreferencePanel: View {
                 VirtualLayoutEditor(profile: $settings.virtualProfiles[index])
             }
         }
-        .alert("重命名方案", isPresented: $renamingProfile) {
-            TextField("方案名称", text: $renameDraft)
-            Button("确定") { applyRename() }
-            Button("取消", role: .cancel) {
-                renameTargetID = nil
-                renameDraft = ""
-            }
-        } message: {
-            Text("给这套虚拟按键方案起个名字")
-        }
         .confirmationDialog("断开当前连接？", isPresented: $confirmDisconnect, titleVisibility: .visible) {
             Button("断开连接", role: .destructive) { session?.onDisconnect() }
             Button("取消", role: .cancel) {}
@@ -190,6 +188,59 @@ struct PreferencePanel: View {
 
     private struct EditingTarget: Identifiable {
         let id: UUID
+    }
+
+    /// 重命名弹窗。系统 `.alert` 里的 TextField 在 iPad 上经常不调出键盘
+    /// （用户反馈 1），这里改成自绘模态卡片 + `@FocusState` 显式聚焦。
+    private var renameDialog: some View {
+        ZStack {
+            Color.black.opacity(0.45)
+                .ignoresSafeArea()
+                .onTapGesture { cancelRename() }
+
+            VStack(alignment: .leading, spacing: 14) {
+                Text("重命名方案")
+                    .font(.headline)
+                Text("给这套虚拟按键方案起个名字")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
+                TextField("方案名称", text: $renameDraft)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($renameFieldFocused)
+                    .submitLabel(.done)
+                    .onSubmit { applyRename() }
+                    .onAppear {
+                        // 等一帧再聚焦：弹窗还在插入动画时键盘请求会被丢掉。
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                            renameFieldFocused = true
+                        }
+                    }
+
+                HStack(spacing: 10) {
+                    Spacer()
+                    Button("取消") { cancelRename() }
+                        .buttonStyle(.bordered)
+                    Button("确定") { applyRename() }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(renameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .padding(18)
+            .frame(maxWidth: 320)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(Color(uiColor: .secondarySystemBackground))
+            )
+            .padding(24)
+        }
+    }
+
+    private func cancelRename() {
+        renameFieldFocused = false
+        renamingProfile = false
+        renameTargetID = nil
+        renameDraft = ""
     }
 
     // MARK: - Chrome
@@ -399,6 +450,10 @@ struct PreferencePanel: View {
                 toggleRow("滑动控视角",
                           subtitle: "只在触屏模式生效：单指拖动 = 转视角，轻点 = 左键",
                           isOn: $settings.lookOnDrag)
+                rowDivider
+                toggleRow("滑动控视角按钮",
+                          subtitle: "开启后画面底部出现可拖动的小圆钮：轻点即可开关「滑动控视角」（与上面的开关同步）",
+                          isOn: $settings.lookOnDragButton)
                 rowDivider
                 sliderRow("视角灵敏度",
                           value: valueText(settings.lookSensitivity, format: "%.1f×"),
@@ -614,6 +669,8 @@ struct PreferencePanel: View {
            let index = settings.virtualProfiles.firstIndex(where: { $0.id == id }) {
             settings.virtualProfiles[index].name = String(name.prefix(24))
         }
+        renameFieldFocused = false
+        renamingProfile = false
         renameTargetID = nil
         renameDraft = ""
     }
