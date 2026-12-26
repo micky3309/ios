@@ -242,10 +242,10 @@ final class FramebufferView: UIView {
     var showMouseButtons: Bool = true {
         didSet { if showMouseButtons != oldValue { updateControlVisibility() } }
     }
-    var showVirtualJoystick: Bool = false {
+    var showVirtualJoystick: Bool = true {
         didSet { if showVirtualJoystick != oldValue { updateControlVisibility() } }
     }
-    var showVirtualKeys: Bool = false {
+    var showVirtualKeys: Bool = true {
         didSet { if showVirtualKeys != oldValue { updateControlVisibility() } }
     }
     var showKeyboardFloatButton: Bool = true {

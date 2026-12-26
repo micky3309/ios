@@ -834,8 +834,8 @@ private struct FramebufferRepresentable: UIViewRepresentable {
     var hostDrawsCursor: Bool = false
     /// 画面上的悬浮控件开关：左右键 / 虚拟摇杆 / 虚拟按键 / 键盘悬浮钮。
     var showMouseButtons: Bool = true
-    var showVirtualJoystick: Bool = false
-    var showVirtualKeys: Bool = false
+    var showVirtualJoystick: Bool = true
+    var showVirtualKeys: Bool = true
     var showKeyboardFloatButton: Bool = true
 
     func makeUIView(context: Context) -> FramebufferView {

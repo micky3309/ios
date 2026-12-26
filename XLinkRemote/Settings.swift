@@ -265,8 +265,8 @@ struct AppSettings: Equatable {
                            frameZoom: 1.0,
                            qualityMode: .quality,
                            showMouseButtons: true,
-                           showVirtualJoystick: false,
-                           showVirtualKeys: false,
+                           showVirtualJoystick: true,
+                           showVirtualKeys: true,
                            showKeyboardFloatButton: true)
     }
 }
