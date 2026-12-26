@@ -154,6 +154,9 @@ type Client struct {
 	stopOnce sync.Once
 	wg       sync.WaitGroup
 
+	failMu  sync.Mutex
+	failMsg string
+
 	connsMu sync.Mutex
 	conns   map[net.Conn]struct{}
 }
@@ -343,6 +346,8 @@ func Start(ctx context.Context, cfg Config) (*Client, error) {
 	}()
 	c.wg.Add(1)
 	go c.acceptLoop()
+	c.wg.Add(1)
+	go c.watchLink()
 
 	log.Infof("直连建立: carrier=%s peer=%s rtt=%s 本地=%s service=%q(%d) device=%s direct_id=%d",
 		car.Tag(), car.RemoteAddr(), car.RTT(), ln.Addr().String(), ans.Service, ans.ServiceID, ans.DeviceID, ans.DirectID)
@@ -453,6 +458,9 @@ func (c *Client) Status() Status {
 	}
 	if c.closed.Load() {
 		st.RelayFallback = true
+		c.failMu.Lock()
+		st.Error = c.failMsg
+		c.failMu.Unlock()
 		return st
 	}
 	st.Running = true
@@ -525,6 +533,28 @@ func (c *Client) acceptLoop() {
 			c.serveLocal(tc)
 		}()
 	}
+}
+
+// watchLink 监视直连载体：对端退出、网络中断或空闲超时导致 QUIC 连接关闭时，
+// 立即把内核标记为不可用（relay_fallback=true + error），让调用方的状态轮询
+// 在数秒内发现并回退 QTGW 中继，而不是继续向已死链路写数据。
+func (c *Client) watchLink() {
+	defer c.wg.Done()
+	select {
+	case <-c.ctx.Done():
+		return
+	case <-c.car.Done():
+	}
+	if c.ctx.Err() != nil {
+		return // 本地主动 Stop 触发的关闭，不算失败
+	}
+	c.failMu.Lock()
+	c.failMsg = "直连链路已断开"
+	c.failMu.Unlock()
+	c.log.Warnf("直连链路已断开: peer=%s service=%q(%d)，等待调用方回退中继",
+		c.peer, c.direct.Service, c.direct.ServiceID)
+	c.closed.Store(true)
+	c.cancel()
 }
 
 // serveLocal 把一条本地 TCP 连接接到直连 link 的逻辑流上，双向搬字节。

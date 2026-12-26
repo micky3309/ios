@@ -183,6 +183,17 @@ func (c *Carrier) Close(reason string) {
 	_ = c.conn.CloseWithError(0, reason)
 }
 
+// Done 返回载体关闭信号：对端关闭、空闲超时或本地 Close 时触发。
+// 直连内核用它感知链路中途失效并通知调用方回退中继。
+func (c *Carrier) Done() <-chan struct{} {
+	if c == nil || c.conn == nil {
+		ch := make(chan struct{})
+		close(ch)
+		return ch
+	}
+	return c.conn.Context().Done()
+}
+
 // RemoteAddr 返回对端地址（日志/诊断用）。
 func (c *Carrier) RemoteAddr() net.Addr {
 	if c == nil || c.conn == nil {
