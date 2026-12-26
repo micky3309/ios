@@ -1752,6 +1752,7 @@ final class QDSKVideoDecoder {
                         parameterSetPointers: pointerBuffer.baseAddress!,
                         parameterSetSizes: sizeBuffer.baseAddress!,
                         nalUnitHeaderLength: 4,
+                        extensions: nil,
                         formatDescriptionOut: &description)
                 }
                 return CMVideoFormatDescriptionCreateFromH264ParameterSets(
