@@ -1149,10 +1149,11 @@ final class FramebufferView: UIView {
 
     /// 显示/隐藏偏好设置里的悬浮控件；隐藏时把还按着的键抬起来。
     private func updateControlVisibility() {
-        // 总开关关闭：虚拟控件（含方案里的鼠标键）全部让位；触控板模式下启用
-        // 旧版固定左右键按钮——触控板模式的一指滑动只移光标，必须有地方按鼠标键。
+        // 总开关关闭：虚拟控件（含方案里的鼠标键）全部让位，恢复改动前的旧版
+        // 固定左右键按钮（改动前它们由 showMouseButtons 控制，触屏/触控板都显示；
+        // 触控板模式的一指滑动只移光标，必须有地方按鼠标键）。
         let hideVirtual = controlsEditing || !virtualControlsEnabled
-        let legacyPads = !virtualControlsEnabled && touchpadMode
+        let legacyPads = !virtualControlsEnabled && showMouseButtons
         leftPad.isHidden = !legacyPads
         rightPad.isHidden = !legacyPads
         joystick?.isHidden = !showVirtualJoystick || hideVirtual

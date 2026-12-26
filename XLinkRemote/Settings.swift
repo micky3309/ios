@@ -427,23 +427,31 @@ enum SettingsStore {
         if defaults.object(forKey: showKeyboardFloatButtonKey) != nil {
             settings.showKeyboardFloatButton = defaults.bool(forKey: showKeyboardFloatButtonKey)
         }
+        // 一次性迁移（c43097e 及更早保存的方案没有鼠标左右键）：首次加载时给所有
+        // 方案（即使被改过名）补上左/右键按钮；之后不再自动补，用户在编辑器里
+        // 删掉鼠标按钮就保持删掉。用独立标记而不是靠方案名判断——旧做法每轮启动
+        // 都会给「默认…」方案重新补回鼠标按钮，用户根本删不掉。
+        let mouseMigrationKey = "xlink.virtualMouseButtonsMigrated"
+        let needsMouseMigration = defaults.object(forKey: mouseMigrationKey) == nil
         if let data = defaults.data(forKey: virtualProfilesKey),
            let decoded = try? JSONDecoder().decode([VirtualControlProfile].self, from: data),
-           !decoded.isEmpty {
-            // 旧版默认方案没有鼠标左右键：升级时给默认方案补上，用户自定义方案不动。
+           !decoded.isEmpty,
+           needsMouseMigration {
             var migrated = false
             settings.virtualProfiles = decoded.map { original in
                 var profile = original
-                if profile.name.hasPrefix("默认") || profile.name.hasPrefix("方向键") {
-                    if profile.ensureMouseButtons(defaultsStyle: profile.name.hasPrefix("方向键")) {
-                        migrated = true
-                    }
+                let arrowsStyle = profile.name.hasPrefix("方向键")
+                if profile.ensureMouseButtons(defaultsStyle: arrowsStyle) {
+                    migrated = true
                 }
                 return profile
             }
             if migrated, let encoded = try? JSONEncoder().encode(settings.virtualProfiles) {
                 defaults.set(encoded, forKey: virtualProfilesKey)
             }
+        }
+        if needsMouseMigration {
+            defaults.set(true, forKey: mouseMigrationKey)
         }
         if let id = defaults.string(forKey: activeVirtualProfileKey),
            settings.virtualProfiles.contains(where: { $0.id.uuidString == id }) {
