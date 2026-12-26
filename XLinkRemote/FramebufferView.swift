@@ -63,6 +63,10 @@ final class FramebufferView: UIView {
     /// keeps a flag of its own so the keyboard button can reflect the real
     /// state, including when the system hides the keyboard on its own.
     var onKeyboardVisibilityChanged: ((Bool) -> Void)?
+    /// 相对位移回调（QDSK kind=5）：参数是画面像素增量。设置后「滑动控视角」
+    /// 拖动的增量直接发相对位移，而不是先绝对定位再移动；为 nil（VNC 或未连接）
+    /// 时回退到原有的绝对移动逻辑。
+    var onRelativeMove: ((Double, Double) -> Void)?
 
     /// Where the remote image is drawn, in view coordinates. Recomputed on every
     /// layout pass and every frame so touches map through exactly what the user
@@ -126,6 +130,7 @@ final class FramebufferView: UIView {
             // host: the gesture that pressed it will never report its end.
             releaseAllButtons()
             longPress.isEnabled = touchpadMode
+            updateControlVisibility()
             if touchpadMode {
                 ensureCursorPoint()
                 // Put the host cursor on the overlay, so the arrow the user is
@@ -252,11 +257,16 @@ final class FramebufferView: UIView {
         didSet { if controlsEditing != oldValue { updateControlVisibility() } }
     }
 
-    /// 偏好的三个开关（左右键 / 虚拟摇杆 / 虚拟按键 / 键盘悬浮钮）。由 SwiftUI
-    /// 包装层在每次 body 求值时写入；只做显示/隐藏和释放还按着的键，不做布局重建。
-    var showMouseButtons: Bool = true {
-        didSet { if showMouseButtons != oldValue { updateControlVisibility() } }
+    /// 按键映射总开关（由 SwiftUI 包装层写入）。
+    ///
+    /// 打开（默认）：画面上的虚拟摇杆/虚拟按键生效，鼠标左右键是方案里的
+    /// 虚拟按键（默认方案已自带）。关闭：虚拟摇杆/虚拟按键隐藏并释放，触控板
+    /// 模式下显示旧版固定的「左 / 右」鼠标按钮，把鼠标键交回给它们。
+    var virtualControlsEnabled: Bool = true {
+        didSet { if virtualControlsEnabled != oldValue { updateControlVisibility() } }
     }
+    /// 虚拟摇杆 / 虚拟按键 / 键盘悬浮钮的显示开关。由 SwiftUI 包装层在每次
+    /// body 求值时写入；只做显示/隐藏和释放还按着的键，不做布局重建。
     var showVirtualJoystick: Bool = true {
         didSet { if showVirtualJoystick != oldValue { updateControlVisibility() } }
     }
@@ -662,6 +672,35 @@ final class FramebufferView: UIView {
         return (x, y)
     }
 
+    /// 相对位移：把手指增量换算成画面像素增量，通过 `onRelativeMove` 直接发
+    /// QDSK `kInputMoveRel`（kind=5，宿主按桌面像素做 MOUSEEVENTF_MOVE 相对移动）。
+    /// 「滑动控视角」需要的正是相对鼠标运动；本地叠加光标只做同向位置估算
+    /// （真实光标由宿主画面渲染），供轻点点击时带坐标用。
+    /// 没有相对通道（VNC 或未连接）时返回 false，调用方回退原有的绝对移动。
+    private func sendRelativeMove(byViewDelta delta: CGPoint, scale: CGFloat) -> Bool {
+        guard let onRelativeMove = onRelativeMove,
+              imageRect.width > 0, imageRect.height > 0,
+              mapper.framebufferWidth > 0, mapper.framebufferHeight > 0 else { return false }
+        let scaled = CGPoint(x: delta.x * scale, y: delta.y * scale)
+        let exactX = scaled.x * CGFloat(mapper.framebufferWidth) / imageRect.width
+                   + cursorRemainder.x
+        let exactY = scaled.y * CGFloat(mapper.framebufferHeight) / imageRect.height
+                   + cursorRemainder.y
+        let stepX = Int(exactX.rounded(.towardZero))
+        let stepY = Int(exactY.rounded(.towardZero))
+        cursorRemainder = CGPoint(x: exactX - CGFloat(stepX), y: exactY - CGFloat(stepY))
+        if stepX != 0 || stepY != 0 {
+            ensureCursorPoint()
+            if let current = cursorPoint {
+                cursorPoint = (x: min(max(current.x + stepX, 0), mapper.framebufferWidth - 1),
+                               y: min(max(current.y + stepY, 0), mapper.framebufferHeight - 1))
+                updateCursorLayer()
+            }
+            onRelativeMove(Double(stepX), Double(stepY))
+        }
+        return true
+    }
+
     // MARK: Gestures
 
     private func setupGestures() {
@@ -886,6 +925,8 @@ final class FramebufferView: UIView {
         case .changed:
             let translation = recognizer.translation(in: self)
             recognizer.setTranslation(.zero, in: self)
+            if sendRelativeMove(byViewDelta: translation,
+                                scale: CGFloat(lookSensitivity)) { return }
             guard let point = moveCursor(byViewDelta: translation,
                                          scale: CGFloat(lookSensitivity)) else { return }
             sendPointer(button: pointerState.mask, at: point)
@@ -988,6 +1029,48 @@ final class FramebufferView: UIView {
         return clampedLastPoint()
     }
 
+    /// 虚拟按键按下：鼠标键走和左右键 pad 一样的指针按钮通路；键盘单键/组合键
+    /// 按顺序发送按下事件（例如 Alt+1 先 Alt 再 1）。
+    private func virtualButtonPressed(_ item: VirtualButtonItem) {
+        if let mouse = item.mouseButton {
+            let button = virtualMouseButton(mouse)
+            let point = padPoint()
+            pointerState.press(button, x: point.x, y: point.y)
+            sendPointer(button: pointerState.mask, at: point)
+            return
+        }
+        for keysym in item.effectiveKeysyms {
+            onKey?(keysym, true)
+        }
+    }
+
+    /// 虚拟按键抬起：鼠标键释放对应按钮；组合键按下的反序抬起，避免修饰键被
+    /// 主键的抬起事件带走后仍留在按下状态。
+    private func virtualButtonReleased(_ item: VirtualButtonItem) {
+        if let mouse = item.mouseButton {
+            let button = virtualMouseButton(mouse)
+            if button == InputMapper.Button.left.rawValue { leftButtonDown = false }
+            if button == InputMapper.Button.right.rawValue { rightButtonDown = false }
+            let point = padPoint()
+            pointerState.release(button, x: point.x, y: point.y)
+            sendPointer(button: pointerState.mask, at: point)
+            return
+        }
+        for keysym in item.effectiveKeysyms.reversed() {
+            onKey?(keysym, false)
+        }
+    }
+
+    /// 方案里的鼠标键号（1=左 2=右 3=中）→ VNC 掩码的按钮值。
+    private func virtualMouseButton(_ index: UInt8) -> UInt8 {
+        switch index {
+        case 1: return InputMapper.Button.left.rawValue
+        case 2: return InputMapper.Button.right.rawValue
+        case 3: return InputMapper.Button.middle.rawValue
+        default: return InputMapper.Button.left.rawValue
+        }
+    }
+
     private func releasePads() {
         leftPad.releaseIfHeld()
         rightPad.releaseIfHeld()
@@ -1066,13 +1149,16 @@ final class FramebufferView: UIView {
 
     /// 显示/隐藏偏好设置里的悬浮控件；隐藏时把还按着的键抬起来。
     private func updateControlVisibility() {
-        let hideVirtual = controlsEditing
-        leftPad.isHidden = !showMouseButtons
-        rightPad.isHidden = !showMouseButtons
+        // 总开关关闭：虚拟控件（含方案里的鼠标键）全部让位；触控板模式下启用
+        // 旧版固定左右键按钮——触控板模式的一指滑动只移光标，必须有地方按鼠标键。
+        let hideVirtual = controlsEditing || !virtualControlsEnabled
+        let legacyPads = !virtualControlsEnabled && touchpadMode
+        leftPad.isHidden = !legacyPads
+        rightPad.isHidden = !legacyPads
         joystick?.isHidden = !showVirtualJoystick || hideVirtual
         for button in keyButtons { button.isHidden = !showVirtualKeys || hideVirtual }
         keyboardFloat.isHidden = !showKeyboardFloatButton
-        if !showMouseButtons { releasePads() }
+        if !legacyPads { releasePads() }
         if !showVirtualJoystick || hideVirtual { joystick?.releaseAll() }
         if !showVirtualKeys || hideVirtual { for button in keyButtons { button.releaseIfHeld() } }
     }
@@ -1104,11 +1190,11 @@ final class FramebufferView: UIView {
         }
         for item in profile.buttons {
             let button = VirtualKeyButton(item: item)
-            button.onPress = { [weak self] keysym in
-                self?.onKey?(keysym, true)
+            button.onPress = { [weak self] item in
+                self?.virtualButtonPressed(item)
             }
-            button.onRelease = { [weak self] keysym in
-                self?.onKey?(keysym, false)
+            button.onRelease = { [weak self] item in
+                self?.virtualButtonReleased(item)
             }
             addSubview(button)
             keyButtons.append(button)
@@ -1164,9 +1250,10 @@ final class FramebufferView: UIView {
             // 虚拟按键：按方案里的归一化中心与尺寸摆放（顺序与方案一致）。
             for (index, button) in keyButtons.enumerated() where index < profile.buttons.count {
                 let item = profile.buttons[index]
-                let side = max(EditorMetrics.minButtonSide,
-                               min(CGFloat(item.size) * shortSide, shortSide * 0.4))
-                button.bounds = CGRect(x: 0, y: 0, width: side, height: side)
+                // 方形/圆形用 size（等比），矩形分别用 width/height；两者走同一
+                // 套最小/最大夹取，编辑器和运行时因此一致。
+                let size = EditorMetrics.buttonSize(item, bounds.size)
+                button.bounds = CGRect(x: 0, y: 0, width: size.width, height: size.height)
                 button.center = CGPoint(x: CGFloat(item.x) * bounds.width,
                                         y: CGFloat(item.y) * bounds.height)
                 button.apply(item: item)
@@ -1190,13 +1277,14 @@ final class FramebufferView: UIView {
     }
 
     private func clampControl(_ control: UIView) {
-        let half = control.bounds.width / 2
+        let halfX = control.bounds.width / 2
+        let halfY = control.bounds.height / 2
         let insets = padInsets
-        guard bounds.width > half * 2, bounds.height > half * 2 else { return }
-        let minX = insets.left + half
-        let maxX = max(minX, bounds.width - insets.right - half)
-        let minY = insets.top + half
-        let maxY = max(minY, bounds.height - insets.bottom - half)
+        guard bounds.width > halfX * 2, bounds.height > halfY * 2 else { return }
+        let minX = insets.left + halfX
+        let maxX = max(minX, bounds.width - insets.right - halfX)
+        let minY = insets.top + halfY
+        let maxY = max(minY, bounds.height - insets.bottom - halfY)
         control.center = CGPoint(
             x: min(max(control.center.x, minX), maxX),
             y: min(max(control.center.y, minY), maxY))
@@ -1439,6 +1527,11 @@ final class MouseButtonPad: UIView, FloatingControlView {
     private var centerStart: CGPoint = .zero
     /// Travel, in points, before a touch becomes a reposition.
     private let dragSlop: CGFloat = 8
+    /// 按住多久才真正发送按下：给「按住拖动调整位置」留出取消窗口，
+    /// 手指在窗口内滑动把按钮拖走就不会误触发一次点击。
+    static let holdDelay: TimeInterval = 0.22
+    private var touchActive = false
+    private var holdWork: DispatchWorkItem?
 
     init(button: UInt8, title: String) {
         self.button = button
@@ -1471,6 +1564,8 @@ final class MouseButtonPad: UIView, FloatingControlView {
     /// Send the release if a button is still held. Called when the connection
     /// drops, the app backgrounds, or the view leaves the screen.
     func releaseIfHeld() {
+        cancelHold()
+        touchActive = false
         let wasHeld = held
         held = false
         dragging = false
@@ -1482,12 +1577,30 @@ final class MouseButtonPad: UIView, FloatingControlView {
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let touch = touches.first else { return }
-        held = true
+        held = false
         dragging = false
+        touchActive = true
         alpha = Self.pressedAlpha
         touchStart = touch.location(in: superview)
         centerStart = center
-        onPress?(button)
+        scheduleHold()
+    }
+
+    private func scheduleHold() {
+        cancelHold()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            guard self.touchActive, !self.dragging, !self.held else { return }
+            self.held = true
+            self.onPress?(self.button)
+        }
+        holdWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.holdDelay, execute: work)
+    }
+
+    private func cancelHold() {
+        holdWork?.cancel()
+        holdWork = nil
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -1498,8 +1611,9 @@ final class MouseButtonPad: UIView, FloatingControlView {
             let dy = location.y - touchStart.y
             guard (dx * dx + dy * dy).squareRoot() > dragSlop else { return }
             dragging = true
-            // The press was a press, not a hold: release before moving, or the
-            // host sees a button held down for the whole drag.
+            // 拖动开始：取消待发的按下；若已经按住，先抬起再移动，别让宿主
+            // 看到按钮在整个拖动过程中一直被按着。
+            cancelHold()
             if held {
                 held = false
                 onRelease?(button)
@@ -1526,8 +1640,15 @@ final class MouseButtonPad: UIView, FloatingControlView {
     }
 
     private func finish() {
+        cancelHold()
+        touchActive = false
         if held {
             held = false
+            onRelease?(button)
+        } else if !dragging {
+            // 没等到长按阈值就松手：按一次轻点处理——立刻按下再抬起，
+            // 这样点按按钮依然是即时的点击，拖动按钮则完全不会触发按下。
+            onPress?(button)
             onRelease?(button)
         }
         alpha = Self.idleAlpha

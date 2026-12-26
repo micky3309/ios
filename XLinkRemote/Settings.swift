@@ -227,8 +227,11 @@ struct AppSettings: Equatable {
     /// every other preference because it belongs to the person, not the session:
     /// reconnecting re-sends it, which is the whole point of remembering it.
     var qualityMode: QualityMode
-    /// 画面上的左键 / 右键两个半透明按钮是否显示。
-    var showMouseButtons: Bool
+    /// 按键映射总开关。
+    ///
+    /// 打开（默认）：画面上的虚拟摇杆/虚拟按键（含方案里的鼠标左右键）生效。
+    /// 关闭：虚拟控件隐藏，触控板模式下显示旧版固定的左/右鼠标按钮。
+    var virtualControlsEnabled: Bool
     /// 左下角虚拟摇杆（映射 WASD）是否显示。
     var showVirtualJoystick: Bool
     /// 右侧六个虚拟按键（Tab/Esc/F/E/回车/空格）是否显示。
@@ -278,7 +281,7 @@ struct AppSettings: Equatable {
                            invertWheelScroll: false,
                            frameZoom: 1.0,
                            qualityMode: .quality,
-                           showMouseButtons: true,
+                            virtualControlsEnabled: true,
                            showVirtualJoystick: true,
                            showVirtualKeys: true,
                            showKeyboardFloatButton: true,
@@ -319,7 +322,9 @@ enum SettingsStore {
     /// The 画质/帧率 preset, as the enum's raw value. Absent means "never chosen",
     /// and the default is 画质优先 — the same default as the Android client.
     private static let qualityModeKey = "xlink.qualityMode"
-    private static let showMouseButtonsKey = "xlink.showMouseButtons"
+    private static let virtualControlsEnabledKey = "xlink.virtualControlsEnabled"
+    /// 旧版「显示左键/右键按钮」的 key，作为总开关的迁移来源，同时写回以兼容降级。
+    private static let legacyShowMouseButtonsKey = "xlink.showMouseButtons"
     private static let showVirtualJoystickKey = "xlink.showVirtualJoystick"
     private static let showVirtualKeysKey = "xlink.showVirtualKeys"
     private static let showKeyboardFloatButtonKey = "xlink.showKeyboardFloatButton"
@@ -407,8 +412,11 @@ enum SettingsStore {
            let chosen = QualityMode(rawValue: raw) {
             settings.qualityMode = chosen
         }
-        if defaults.object(forKey: showMouseButtonsKey) != nil {
-            settings.showMouseButtons = defaults.bool(forKey: showMouseButtonsKey)
+        if defaults.object(forKey: virtualControlsEnabledKey) != nil {
+            settings.virtualControlsEnabled = defaults.bool(forKey: virtualControlsEnabledKey)
+        } else if defaults.object(forKey: legacyShowMouseButtonsKey) != nil {
+            // 旧版关掉左右键按钮的用户，升级后保持「总开关关闭、回到固定左右键」。
+            settings.virtualControlsEnabled = defaults.bool(forKey: legacyShowMouseButtonsKey)
         }
         if defaults.object(forKey: showVirtualJoystickKey) != nil {
             settings.showVirtualJoystick = defaults.bool(forKey: showVirtualJoystickKey)
@@ -422,7 +430,20 @@ enum SettingsStore {
         if let data = defaults.data(forKey: virtualProfilesKey),
            let decoded = try? JSONDecoder().decode([VirtualControlProfile].self, from: data),
            !decoded.isEmpty {
-            settings.virtualProfiles = decoded
+            // 旧版默认方案没有鼠标左右键：升级时给默认方案补上，用户自定义方案不动。
+            var migrated = false
+            settings.virtualProfiles = decoded.map { original in
+                var profile = original
+                if profile.name.hasPrefix("默认") || profile.name.hasPrefix("方向键") {
+                    if profile.ensureMouseButtons(defaultsStyle: profile.name.hasPrefix("方向键")) {
+                        migrated = true
+                    }
+                }
+                return profile
+            }
+            if migrated, let encoded = try? JSONEncoder().encode(settings.virtualProfiles) {
+                defaults.set(encoded, forKey: virtualProfilesKey)
+            }
         }
         if let id = defaults.string(forKey: activeVirtualProfileKey),
            settings.virtualProfiles.contains(where: { $0.id.uuidString == id }) {
@@ -462,7 +483,9 @@ enum SettingsStore {
         defaults.set(settings.invertWheelScroll, forKey: invertWheelKey)
         defaults.set(settings.frameZoom, forKey: frameZoomKey)
         defaults.set(settings.qualityMode.rawValue, forKey: qualityModeKey)
-        defaults.set(settings.showMouseButtons, forKey: showMouseButtonsKey)
+        defaults.set(settings.virtualControlsEnabled, forKey: virtualControlsEnabledKey)
+        // 写回旧 key，降级到旧版本时行为保持一致（旧版把它当「显示左右键按钮」）。
+        defaults.set(settings.virtualControlsEnabled, forKey: legacyShowMouseButtonsKey)
         defaults.set(settings.showVirtualJoystick, forKey: showVirtualJoystickKey)
         defaults.set(settings.showVirtualKeys, forKey: showVirtualKeysKey)
         defaults.set(settings.showKeyboardFloatButton, forKey: showKeyboardFloatButtonKey)

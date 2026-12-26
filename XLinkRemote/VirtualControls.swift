@@ -284,15 +284,18 @@ final class VirtualJoystickView: UIView, FloatingControlView {
 /// 可按住、可长按的虚拟按键：按下发键按下，松开发键抬起。
 /// 位置、大小、映射键来自「虚拟按键方案」；参数在设置里的布局编辑界面调整，
 /// 运行时按钮本身不拖动（避免与按下发键冲突）。
+/// 映射可以是单个键盘按键、组合键（依次按下、反序抬起）或鼠标按键；外形支持
+/// 方形圆角、圆形、矩形（圆角）。鼠标与组合键的分发在 FramebufferView 里做，
+/// 这里只负责视觉与触摸状态。
 final class VirtualKeyButton: UIView, FloatingControlView {
 
     static let size: CGFloat = 56
 
     let itemID: UUID
-    private(set) var keysym: UInt32
-    var title: String
-    var onPress: ((UInt32) -> Void)?
-    var onRelease: ((UInt32) -> Void)?
+    private(set) var item: VirtualButtonItem
+    var title: String { return item.title }
+    var onPress: ((VirtualButtonItem) -> Void)?
+    var onRelease: ((VirtualButtonItem) -> Void)?
 
     private let titleLabel = UILabel()
     private var held = false
@@ -301,47 +304,58 @@ final class VirtualKeyButton: UIView, FloatingControlView {
 
     init(item: VirtualButtonItem) {
         self.itemID = item.id
-        self.keysym = item.keysym
-        self.title = item.title
+        self.item = item
         super.init(frame: .zero)
         backgroundColor = UIColor.white.withAlphaComponent(0.2)
         layer.borderWidth = 1
         layer.borderColor = UIColor.white.withAlphaComponent(0.6).cgColor
         alpha = Self.idleAlpha
         isMultipleTouchEnabled = false
-        titleLabel.text = title
         titleLabel.textColor = UIColor.white
         titleLabel.textAlignment = .center
         titleLabel.adjustsFontSizeToFitWidth = true
-        titleLabel.minimumScaleFactor = 0.4
+        titleLabel.minimumScaleFactor = 0.35
         titleLabel.isUserInteractionEnabled = false
         addSubview(titleLabel)
+        refresh()
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
-    /// 方案编辑后（换键/改标题）更新按钮显示。连接期间一般不变，但保持同步。
+    /// 方案编辑后（换键/形状/大小）更新按钮显示。连接期间一般不变，但保持同步。
     func apply(item: VirtualButtonItem) {
-        keysym = item.keysym
-        title = item.title
-        titleLabel.text = title
+        self.item = item
+        refresh()
+    }
+
+    private func refresh() {
+        titleLabel.text = item.title
         setNeedsLayout()
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        layer.cornerRadius = bounds.width * 0.26
-        let side = bounds.width
-        let count = title.count
+        let minSide = min(bounds.width, bounds.height)
+        switch item.shape {
+        case .square:
+            layer.cornerRadius = bounds.width * 0.26
+        case .circle:
+            layer.cornerRadius = minSide / 2
+        case .rectangle:
+            layer.cornerRadius = minSide * 0.22
+        }
+        let count = titleLabel.text?.count ?? 0
         let fontSize: CGFloat
-        if count >= 4 {
-            fontSize = max(11, side * 0.22)
+        if count >= 6 {
+            fontSize = max(9, minSide * 0.17)
+        } else if count >= 4 {
+            fontSize = max(10, minSide * 0.21)
         } else if count >= 3 {
-            fontSize = max(12, side * 0.26)
+            fontSize = max(11, minSide * 0.25)
         } else {
-            fontSize = max(14, side * 0.34)
+            fontSize = max(13, minSide * 0.32)
         }
         titleLabel.font = .systemFont(ofSize: fontSize, weight: .semibold)
         titleLabel.frame = bounds.insetBy(dx: 3, dy: 3)
@@ -352,14 +366,14 @@ final class VirtualKeyButton: UIView, FloatingControlView {
         let wasHeld = held
         held = false
         alpha = Self.idleAlpha
-        if wasHeld { onRelease?(keysym) }
+        if wasHeld { onRelease?(item) }
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard !held else { return }
         held = true
         alpha = Self.pressedAlpha
-        onPress?(keysym)
+        onPress?(item)
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -374,7 +388,7 @@ final class VirtualKeyButton: UIView, FloatingControlView {
         if held {
             held = false
             alpha = Self.idleAlpha
-            onRelease?(keysym)
+            onRelease?(item)
         }
     }
 }

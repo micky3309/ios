@@ -93,53 +93,65 @@ struct RemoteMenu: View {
 
     /// Whether the stack is showing.
     @State private var isExpanded = false
+    /// 菜单锚点相对默认位置（右 20 / 下 20）的偏移，可拖动并记住。
+    @State private var anchorOffset: CGSize = .zero
+    @State private var dragStartOffset: CGSize?
+    @State private var dragMoved = false
+    @State private var hasLoadedAnchorOffset = false
 
     var body: some View {
-        ZStack(alignment: .bottomTrailing) {
-
-            if isExpanded {
-                // A backdrop that only exists while expanded. Clear fill, but it
-                // still has to be hit-testable, so `Color.clear` is wrapped in a
-                // shape with a real `contentShape`.
-                Color.black.opacity(0.001)
-                    .ignoresSafeArea()
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        collapse()
-                    }
-                    .transition(.opacity)
-            }
-
-            VStack(alignment: .trailing, spacing: 12) {
+        GeometryReader { geometry in
+            ZStack(alignment: .bottomTrailing) {
 
                 if isExpanded {
-                    // First in the stack, so it sits closest to the anchor: the
-                    // keyboard is the entry used most often and the thumb
-                    // reaches the top row most comfortably.
-                    keyboardRow
-                        .transition(.asymmetric(
-                            insertion: .move(edge: .bottom).combined(with: .opacity),
-                            removal: .opacity))
+                    // A backdrop that only exists while expanded. Clear fill, but it
+                    // still has to be hit-testable, so `Color.clear` is wrapped in a
+                    // shape with a real `contentShape`.
+                    Color.black.opacity(0.001)
+                        .ignoresSafeArea()
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            collapse()
+                        }
+                        .transition(.opacity)
+                }
 
-                    ForEach(RemoteDestination.allCases) { item in
-                        menuRow(item)
-                            // The transition belongs on the ROW, not on the
-                            // `ForEach`: SwiftUI applies a transition on a
-                            // ForEach to the container, where it is silently
-                            // dropped, so the rows would pop in with no
-                            // animation at all.
+                VStack(alignment: .trailing, spacing: 12) {
+
+                    if isExpanded {
+                        // First in the stack, so it sits closest to the anchor: the
+                        // keyboard is the entry used most often and the thumb
+                        // reaches the top row most comfortably.
+                        keyboardRow
                             .transition(.asymmetric(
                                 insertion: .move(edge: .bottom).combined(with: .opacity),
                                 removal: .opacity))
-                    }
-                }
 
-                anchorButton
+                        ForEach(RemoteDestination.allCases) { item in
+                            menuRow(item)
+                                // The transition belongs on the ROW, not on the
+                                // `ForEach`: SwiftUI applies a transition on a
+                                // ForEach to the container, where it is silently
+                                // dropped, so the rows would pop in with no
+                                // animation at all.
+                                .transition(.asymmetric(
+                                    insertion: .move(edge: .bottom).combined(with: .opacity),
+                                    removal: .opacity))
+                        }
+                    }
+
+                    anchorButton
+                }
+                .padding(.trailing, 20)
+                .padding(.bottom, 20)
+                // 拖动后的偏移：锚点离开默认右下角，展开的菜单行跟着走。
+                .offset(x: anchorOffset.width, y: anchorOffset.height)
             }
-            .padding(.trailing, 20)
-            .padding(.bottom, 20)
+            .frame(width: geometry.size.width, height: geometry.size.height,
+                   alignment: .bottomTrailing)
+            .onAppear { loadAnchorOffsetIfNeeded() }
+            .animation(.spring(response: 0.32, dampingFraction: 0.82), value: isExpanded)
         }
-        .animation(.spring(response: 0.32, dampingFraction: 0.82), value: isExpanded)
         // No `allowsHitTesting` fiddling: the ZStack sizes itself to its
         // children, so collapsed it is exactly the 44 pt button and the touches
         // around it reach the framebuffer. The full-screen backdrop only exists
@@ -149,28 +161,93 @@ struct RemoteMenu: View {
     // MARK: Anchor
 
     private var anchorButton: some View {
-        Button {
-            isExpanded.toggle()
-        } label: {
-            Image(systemName: isExpanded ? "xmark" : "slider.horizontal.3")
-                .font(.system(size: 18, weight: .semibold))
-                .foregroundStyle(.white)
-                .frame(width: 44, height: 44)
-                .background(
-                    Circle()
-                        .fill(Color.black.opacity(0.45))
-                        .overlay(
-                            Circle().stroke(Color.white.opacity(0.12), lineWidth: 0.5)
-                        )
-                )
-                // Rotation is cosmetic but it is the only cue that the same
-                // button now means "close"; the glyph swap alone is too subtle
-                // under a finger.
-                .rotationEffect(.degrees(isExpanded ? 90 : 0))
-        }
-        .buttonStyle(.plain)
+        // 轻点 = 展开/收起；按住拖动 = 移动菜单锚点（位置记在 UserDefaults）。
+        // 用单个 DragGesture 同时承载两者：位移超过阈值就进入拖动，松手时若没拖过
+        // 阈值则当作轻点切换，避免 Button 与拖动手势打架。
+        Image(systemName: isExpanded ? "xmark" : "slider.horizontal.3")
+            .font(.system(size: 18, weight: .semibold))
+            .foregroundStyle(.white)
+            .frame(width: 44, height: 44)
+            .background(
+                Circle()
+                    .fill(Color.black.opacity(0.45))
+                    .overlay(
+                        Circle().stroke(Color.white.opacity(0.12), lineWidth: 0.5)
+                    )
+            )
+            // Rotation is cosmetic but it is the only cue that the same
+            // button now means "close"; the glyph swap alone is too subtle
+            // under a finger.
+            .rotationEffect(.degrees(isExpanded ? 90 : 0))
+            .contentShape(Circle())
+            .gesture(anchorGesture)
         .accessibilityLabel(isExpanded ? "收起菜单" : "打开菜单")
         .accessibilityAddTraits(.isButton)
+        .accessibilityHint("轻点打开或收起菜单，按住拖动可移动位置")
+        .accessibilityAction {
+            isExpanded.toggle()
+        }
+    }
+
+    private var anchorGesture: some Gesture {
+        DragGesture(minimumDistance: 0)
+            .onChanged { value in
+                if dragStartOffset == nil {
+                    dragStartOffset = anchorOffset
+                    dragMoved = false
+                }
+                let translation = value.translation
+                if !dragMoved {
+                    guard (translation.width * translation.width
+                           + translation.height * translation.height).squareRoot() >= 6 else { return }
+                    dragMoved = true
+                }
+                let start = dragStartOffset ?? anchorOffset
+                anchorOffset = clampAnchor(CGSize(width: start.width + translation.width,
+                                                  height: start.height + translation.height))
+            }
+            .onEnded { _ in
+                let wasDrag = dragMoved
+                dragStartOffset = nil
+                dragMoved = false
+                if wasDrag {
+                    saveAnchorOffset()
+                } else {
+                    isExpanded.toggle()
+                }
+            }
+    }
+
+    // MARK: Anchor position
+
+    private static let anchorOffsetKey = "xlink.remoteMenuOffset"
+
+    private func loadAnchorOffsetIfNeeded() {
+        guard !hasLoadedAnchorOffset else { return }
+        hasLoadedAnchorOffset = true
+        if let raw = UserDefaults.standard.string(forKey: Self.anchorOffsetKey) {
+            let parts = raw.split(separator: ",")
+            if parts.count == 2,
+               let x = Double(parts[0].trimmingCharacters(in: .whitespaces)),
+               let y = Double(parts[1].trimmingCharacters(in: .whitespaces)) {
+                anchorOffset = clampAnchor(CGSize(width: x, height: y))
+            }
+        }
+    }
+
+    /// 锚点圆心保持在屏幕内（至少 26pt 边距），默认圆心在右下角 (w-42, h-42)。
+    private func clampAnchor(_ offset: CGSize) -> CGSize {
+        let size = UIScreen.main.bounds.size
+        guard size.width > 0, size.height > 0 else { return offset }
+        let defaultCenter = CGPoint(x: size.width - 20 - 22, y: size.height - 20 - 22)
+        let centerX = min(max(defaultCenter.x + offset.width, 26), size.width - 26)
+        let centerY = min(max(defaultCenter.y + offset.height, 26), size.height - 26)
+        return CGSize(width: centerX - defaultCenter.x, height: centerY - defaultCenter.y)
+    }
+
+    private func saveAnchorOffset() {
+        UserDefaults.standard.set("\(Int(anchorOffset.width)),\(Int(anchorOffset.height))",
+                                  forKey: Self.anchorOffsetKey)
     }
 
     // MARK: Rows

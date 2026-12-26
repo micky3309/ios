@@ -1034,6 +1034,19 @@ final class QDSKConnection: QDSKChannel {
                         y: min(max(y, 0), streamHeight - 1))
     }
 
+    /// Sends a relative pointer move (`kInputMoveRel`, kind 5): `dx`/`dy` are
+    /// deltas in stream pixels, not coordinates. The host injects a relative
+    /// `MOUSEEVENTF_MOVE`, which is what camera-look motion needs; an absolute
+    /// move to a stream coordinate would snap the desktop cursor instead.
+    /// Used by 滑动控视角; the caller checks that the kernel exists before
+    /// feeding deltas here.
+    func sendRelativeMove(dx: Double, dy: Double) {
+        let stepX = Int32(max(-32000, min(32000, dx.rounded())))
+        let stepY = Int32(max(-32000, min(32000, dy.rounded())))
+        guard stepX != 0 || stepY != 0 else { return }
+        _ = write(QDSK.inputFrame(kind: .moveRelative, x: stepX, y: stepY))
+    }
+
     /// Sends one button transition at `x`/`y`.
     ///
     /// The coordinates are not decoration: the host injects a button event by

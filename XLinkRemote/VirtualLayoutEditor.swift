@@ -4,9 +4,10 @@
 //
 //  虚拟按键方案的布局编辑界面（进入后远程画面只读，不可操控）：
 //  - 拖动按键 / 摇杆：移动位置（归一化坐标）；
-//  - 拖右下角圆点：调整大小；
+//  - 拖右下角圆点：调整大小（方形/圆形等比；矩形分别调宽/高）；
 //  - 点右上角 ×：删除（摇杆删除后可在顶栏「添加摇杆」加回来）；
-//  - 轻点按键：弹出键盘选择器更换映射键；
+//  - 轻点按键：打开「按键设置」——形状（方形/圆形/矩形）、键盘单键或组合键
+//    （如 Alt+1）、鼠标左/右/中键映射；
 //  - 顶栏：完成 / 添加按键 / 添加摇杆；底栏：摇杆映射（WASD / 方向键）。
 //
 //  远程画面来自 RemoteFrameHub：ContentView 每收到一帧就写入最新图，编辑器
@@ -51,9 +52,9 @@ struct VirtualLayoutEditor: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var frameImage: CGImage?
-    @State private var keyPickTarget: KeyPickTarget?
+    @State private var editTarget: EditTarget?
 
-    private struct KeyPickTarget: Identifiable {
+    private struct EditTarget: Identifiable {
         let id: UUID
     }
 
@@ -84,8 +85,8 @@ struct VirtualLayoutEditor: View {
                 frameImage = latest
             }
         }
-        .sheet(item: $keyPickTarget) { target in
-            keyPicker(for: target)
+        .sheet(item: $editTarget) { target in
+            buttonEditor(for: target)
         }
     }
 
@@ -117,7 +118,7 @@ struct VirtualLayoutEditor: View {
                 EditorKeyControl(
                     item: buttonBinding(item.id),
                     canvasSize: size,
-                    onTap: { keyPickTarget = KeyPickTarget(id: item.id) },
+                    onTap: { editTarget = EditTarget(id: item.id) },
                     onDelete: { profile.buttons.removeAll { $0.id == item.id } }
                 )
             }
@@ -251,7 +252,7 @@ struct VirtualLayoutEditor: View {
                     .frame(width: 0.5, height: 22)
             }
 
-            Text("拖动移动 · 点按键换键 · 右下圆点缩放 · 右上 × 删除")
+            Text("拖动移动 · 点按键改映射/形状 · 右下角缩放（矩形可调宽高）· 右上加号 × 删除")
                 .font(.system(size: 12))
                 .foregroundStyle(.white.opacity(0.78))
                 .lineLimit(1)
@@ -295,18 +296,19 @@ struct VirtualLayoutEditor: View {
         )
     }
 
-    // MARK: 选键弹层
+    // MARK: 按键设置弹层
 
     @ViewBuilder
-    private func keyPicker(for target: KeyPickTarget) -> some View {
-        let current = profile.buttons.first(where: { $0.id == target.id })?.keysym
-        VirtualKeyPickerView(current: current) { keysym in
+    private func buttonEditor(for target: EditTarget) -> some View {
+        let current = profile.buttons.first(where: { $0.id == target.id })
+            ?? VirtualButtonItem(x: 0.5, y: 0.5, size: VirtualControlProfile.defaultButtonSize, keysym: 0x20)
+        VirtualButtonEditorView(item: current) { updated in
             if let index = profile.buttons.firstIndex(where: { $0.id == target.id }) {
-                profile.buttons[index].keysym = keysym
+                profile.buttons[index] = updated
             }
-            keyPickTarget = nil
+            editTarget = nil
         } onCancel: {
-            keyPickTarget = nil
+            editTarget = nil
         }
     }
 }
@@ -318,10 +320,19 @@ enum EditorMetrics {
     static let minButtonSide: CGFloat = 36
     static let minJoystickSide: CGFloat = 72
 
-    static func buttonSide(_ norm: Double, _ canvas: CGSize) -> CGFloat {
+    /// 按键在给定画布上的显示尺寸：方形/圆形是边长（size），矩形分别用
+    /// width/height（都相对短边归一化）。编辑器和运行时共用，保证所见即所得。
+    static func buttonSize(_ item: VirtualButtonItem, _ canvas: CGSize) -> CGSize {
         let short = max(min(canvas.width, canvas.height), 1)
-        let maxSide = short * 0.4
-        return min(max(CGFloat(norm) * short, minButtonSide), maxSide)
+        switch item.shape {
+        case .square, .circle:
+            let side = min(max(CGFloat(item.size) * short, minButtonSide), short * 0.6)
+            return CGSize(width: side, height: side)
+        case .rectangle:
+            let width = min(max(CGFloat(item.effectiveWidth) * short, minButtonSide), short * 0.75)
+            let height = min(max(CGFloat(item.effectiveHeight) * short, minButtonSide), short * 0.75)
+            return CGSize(width: width, height: height)
+        }
     }
 
     static func joystickSide(_ norm: Double, _ canvas: CGSize) -> CGFloat {
@@ -341,8 +352,8 @@ private struct EditorKeyControl: View {
 
     @State private var moveStart: CGPoint?
 
-    private var side: CGFloat {
-        return EditorMetrics.buttonSide(item.size, canvasSize)
+    private var size: CGSize {
+        return EditorMetrics.buttonSize(item, canvasSize)
     }
 
     private var center: CGPoint {
@@ -351,46 +362,72 @@ private struct EditorKeyControl: View {
     }
 
     var body: some View {
-        let side = self.side
+        let size = self.size
         let center = self.center
-        let corner = side * 0.24
+        let corner = cornerRadius(for: size)
 
         ZStack {
-            RoundedRectangle(cornerRadius: corner, style: .continuous)
-                .fill(Color.white.opacity(0.22))
-                .overlay(
-                    RoundedRectangle(cornerRadius: corner, style: .continuous)
-                        .stroke(Color.white.opacity(0.85), lineWidth: 1.5)
-                )
-                .overlay(
-                    Text(item.title)
-                        .font(.system(size: fontSize(for: side), weight: .semibold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.4)
-                        .padding(4)
-                )
-                .frame(width: side, height: side)
-                .contentShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+            shapeBackground(size: size, corner: corner)
+                .frame(width: size.width, height: size.height)
+                .contentShape(Rectangle())
                 .position(center)
                 .onTapGesture { onTap() }
                 .gesture(moveGesture)
                 .accessibilityLabel("虚拟按键 \(item.title)")
-                .accessibilityHint("轻点更换映射键，拖动调整位置")
+                .accessibilityHint("轻点打开按键设置（形状、映射键、鼠标键），拖动调整位置")
 
             deleteBadge
-                .position(x: center.x + side / 2, y: center.y - side / 2)
+                .position(x: center.x + size.width / 2, y: center.y - size.height / 2)
 
             resizeHandle
-                .position(x: center.x + side / 2 - 4, y: center.y + side / 2 - 4)
+                .position(x: center.x + size.width / 2 - 4,
+                          y: center.y + size.height / 2 - 4)
         }
     }
 
-    private func fontSize(for side: CGFloat) -> CGFloat {
+    private func cornerRadius(for size: CGSize) -> CGFloat {
+        let minSide = min(size.width, size.height)
+        switch item.shape {
+        case .square: return minSide * 0.24
+        case .circle: return minSide / 2
+        case .rectangle: return minSide * 0.20
+        }
+    }
+
+    @ViewBuilder
+    private func shapeBackground(size: CGSize, corner: CGFloat) -> some View {
+        let fill = Color.white.opacity(0.22)
+        let stroke = Color.white.opacity(0.85)
+        let label = Text(item.title)
+            .font(.system(size: fontSize(for: size), weight: .semibold))
+            .foregroundStyle(.white)
+            .lineLimit(1)
+            .minimumScaleFactor(0.35)
+            .padding(4)
+        switch item.shape {
+        case .circle:
+            Circle()
+                .fill(fill)
+                .overlay(Circle().stroke(stroke, lineWidth: 1.5))
+                .overlay(label)
+        case .square, .rectangle:
+            RoundedRectangle(cornerRadius: corner, style: .continuous)
+                .fill(fill)
+                .overlay(
+                    RoundedRectangle(cornerRadius: corner, style: .continuous)
+                        .stroke(stroke, lineWidth: 1.5)
+                )
+                .overlay(label)
+        }
+    }
+
+    private func fontSize(for size: CGSize) -> CGFloat {
+        let minSide = min(size.width, size.height)
         let count = item.title.count
-        if count >= 4 { return max(10, side * 0.20) }
-        if count >= 3 { return max(11, side * 0.24) }
-        return max(12, side * 0.32)
+        if count >= 6 { return max(9, minSide * 0.17) }
+        if count >= 4 { return max(10, minSide * 0.20) }
+        if count >= 3 { return max(11, minSide * 0.24) }
+        return max(12, minSide * 0.32)
     }
 
     private var deleteBadge: some View {
@@ -426,8 +463,9 @@ private struct EditorKeyControl: View {
                 guard let start = moveStart else { return }
                 let width = max(canvasSize.width, 1)
                 let height = max(canvasSize.height, 1)
-                let halfX = (side / 2) / width
-                let halfY = (side / 2) / height
+                let current = size
+                let halfX = (current.width / 2) / width
+                let halfY = (current.height / 2) / height
                 let nx = Double(start.x) + Double(value.translation.width) / Double(width)
                 let ny = Double(start.y) + Double(value.translation.height) / Double(height)
                 item.x = min(max(nx, Double(halfX)), 1 - Double(halfX))
@@ -443,21 +481,31 @@ private struct EditorKeyControl: View {
             .onChanged { value in
                 let c = center
                 let location = value.location
-                let half = max(abs(location.x - c.x), abs(location.y - c.y))
                 let short = max(min(canvasSize.width, canvasSize.height), 1)
-                let newSide = min(max(half * 2, EditorMetrics.minButtonSide), short * 0.4)
-                item.size = Double(newSide / short)
-                clampPosition(side: newSide)
+                switch item.shape {
+                case .square, .circle:
+                    let half = max(abs(location.x - c.x), abs(location.y - c.y))
+                    let newSide = min(max(half * 2, EditorMetrics.minButtonSide), short * 0.6)
+                    item.size = Double(newSide / short)
+                case .rectangle:
+                    // 矩形：手指离中心越远，对应轴的那一边越长；两轴独立。
+                    let newWidth = min(max(abs(location.x - c.x) * 2, EditorMetrics.minButtonSide), short * 0.75)
+                    let newHeight = min(max(abs(location.y - c.y) * 2, EditorMetrics.minButtonSide), short * 0.75)
+                    item.width = Double(newWidth / short)
+                    item.height = Double(newHeight / short)
+                }
+                clampPosition()
             }
     }
 
-    private func clampPosition(side: CGFloat) {
+    private func clampPosition() {
+        let current = size
         let width = max(canvasSize.width, 1)
         let height = max(canvasSize.height, 1)
-        let halfX = Double((side / 2) / width)
-        let halfY = Double((side / 2) / height)
-        item.x = min(max(item.x, halfX), 1 - halfX)
-        item.y = min(max(item.y, halfY), 1 - halfY)
+        let halfX = Double((current.width / 2) / width)
+        let halfY = Double((current.height / 2) / height)
+        item.x = min(max(item.x, Double(halfX)), 1 - Double(halfX))
+        item.y = min(max(item.y, Double(halfY)), 1 - Double(halfY))
     }
 }
 
@@ -571,7 +619,7 @@ private struct EditorJoystickControl: View {
     }
 }
 
-// MARK: - 选键弹层
+// MARK: - 选键弹层（单键，保留给旧调用方）
 
 struct VirtualKeyPickerView: View {
     let current: UInt32?
@@ -633,5 +681,296 @@ struct VirtualKeyPickerView: View {
                 .foregroundStyle(selected ? Color.accentColor : Color.primary)
         }
         .buttonStyle(.plain)
+    }
+}
+
+// MARK: - 按键设置（形状 / 组合键 / 鼠标键）
+
+/// 轻点布局里的虚拟按键后弹出的设置页：
+/// - 形状：方形 / 圆形 / 矩形；
+/// - 鼠标映射：左键 / 右键 / 中键（或不用鼠标）；
+/// - 键盘映射：修饰键（可多选，如 Shift/Ctrl/Alt/Win）+ 主键（单选），
+///   合起来组成组合键（例如 Alt+1）。保存后按键标题会显示 "Alt+1"、"左键" 等。
+struct VirtualButtonEditorView: View {
+    let original: VirtualButtonItem
+    let onApply: (VirtualButtonItem) -> Void
+    let onCancel: () -> Void
+
+    @State private var shape: VirtualKeyShape
+    @State private var mouseButton: UInt8?
+    @State private var selectedModifiers: Set<UInt32>
+    @State private var mainKey: UInt32?
+
+    init(item: VirtualButtonItem,
+         onApply: @escaping (VirtualButtonItem) -> Void,
+         onCancel: @escaping () -> Void) {
+        self.original = item
+        self.onApply = onApply
+        self.onCancel = onCancel
+        _shape = State(initialValue: item.shape)
+        if let mouse = item.mouseButton {
+            _mouseButton = State(initialValue: mouse)
+            _selectedModifiers = State(initialValue: [])
+            _mainKey = State(initialValue: nil)
+        } else {
+            let keys = item.effectiveKeysyms
+            let modifiers = Set(keys.filter { VirtualKeyCatalog.isModifier($0) })
+            let nonModifiers = keys.filter { !VirtualKeyCatalog.isModifier($0) }
+            _mouseButton = State(initialValue: nil)
+            _selectedModifiers = State(initialValue: modifiers)
+            _mainKey = State(initialValue: nonModifiers.last)
+        }
+    }
+
+    private var previewKeysyms: [UInt32] {
+        if mouseButton != nil { return [] }
+        return VirtualKeyCatalog.canonicalCombo(modifiers: Array(selectedModifiers), key: mainKey)
+    }
+
+    private var previewTitle: String {
+        if let mouse = mouseButton {
+            return VirtualKeyCatalog.mouseChoices.first(where: { $0.button == mouse })?.title ?? "鼠标\(mouse)"
+        }
+        let keys = previewKeysyms
+        if keys.isEmpty { return original.title }
+        return keys.map { VirtualKeyCatalog.title(for: $0) }.joined(separator: "+")
+    }
+
+    private var previewSummary: String {
+        if mouseButton != nil {
+            return "鼠标按键：触屏点按或触控板按住时发送鼠标按下，松开时抬起"
+        }
+        let keys = previewKeysyms
+        if keys.isEmpty { return "还没有选择按键（保存后保持原映射）" }
+        if keys.count == 1 { return "键盘单键：\(VirtualKeyCatalog.title(for: keys[0]))" }
+        return "键盘组合键：按下时按顺序依次按下，松开时反序抬起"
+    }
+
+    private var canApply: Bool {
+        if mouseButton != nil { return true }
+        return mainKey != nil || !selectedModifiers.isEmpty
+    }
+
+    private let keyColumns = [GridItem(.adaptive(minimum: 52), spacing: 8)]
+    private let modifierColumns = [GridItem(.adaptive(minimum: 70), spacing: 8)]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 14) {
+                Text("按键设置")
+                    .font(.system(size: 17, weight: .semibold))
+                Spacer()
+                Button("取消", action: onCancel)
+                    .font(.system(size: 15))
+                Button {
+                    apply()
+                } label: {
+                    Text("保存")
+                        .font(.system(size: 15, weight: .semibold))
+                }
+                .disabled(!canApply)
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 16)
+            .padding(.bottom, 8)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    previewCard
+                    shapeSection
+                    mouseSection
+                    modifierSection
+                    mainKeySection
+                }
+                .padding(.horizontal, 18)
+                .padding(.bottom, 24)
+            }
+        }
+        .presentationDetents([.large])
+        .presentationDragIndicator(.visible)
+    }
+
+    // MARK: 预览
+
+    private var previewCard: some View {
+        HStack(spacing: 12) {
+            Text(previewTitle)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(Color.primary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.5)
+                .frame(minWidth: 86, minHeight: 46)
+                .padding(.horizontal, 12)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.secondary.opacity(0.14))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(Color.secondary.opacity(0.45), lineWidth: 1)
+                        )
+                )
+            VStack(alignment: .leading, spacing: 3) {
+                Text("当前映射")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Text(previewSummary)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    // MARK: 形状
+
+    private var shapeSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("形状")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.secondary)
+            Picker("形状", selection: $shape) {
+                ForEach(VirtualKeyShape.allCases) { item in
+                    Text(item.title).tag(item)
+                }
+            }
+            .pickerStyle(.segmented)
+            Text("方形/圆形：拖右下角圆点等比缩放。矩形：拖右下角圆点可分别调整宽和高。")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    // MARK: 鼠标映射
+
+    private var mouseSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("鼠标映射")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                mouseButtonChip(title: "不用鼠标", button: nil)
+                ForEach(VirtualKeyCatalog.mouseChoices) { choice in
+                    mouseButtonChip(title: "鼠标\(choice.title)", button: choice.button)
+                }
+            }
+            Text("选择鼠标键会清掉键盘映射；改回键盘时点下面的按键即可。")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func mouseButtonChip(title: String, button: UInt8?) -> some View {
+        let selected = mouseButton == button
+        return Button {
+            mouseButton = button
+        } label: {
+            Text(title)
+                .font(.system(size: 13, weight: selected ? .bold : .medium))
+                .lineLimit(1)
+                .minimumScaleFactor(0.65)
+                .frame(maxWidth: .infinity, minHeight: 40)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(selected ? Color.accentColor.opacity(0.25) : Color.secondary.opacity(0.12))
+                )
+                .foregroundStyle(selected ? Color.accentColor : Color.primary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: 修饰键
+
+    private var modifierSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("修饰键（可多选，组合成如 Alt+1）")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.secondary)
+            LazyVGrid(columns: modifierColumns, spacing: 8) {
+                ForEach(VirtualKeyCatalog.modifiers) { choice in
+                    let selected = selectedModifiers.contains(choice.keysym) && mouseButton == nil
+                    Button {
+                        toggleModifier(choice.keysym)
+                    } label: {
+                        Text(choice.title)
+                            .font(.system(size: 14, weight: selected ? .bold : .medium))
+                            .frame(maxWidth: .infinity, minHeight: 40)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(selected ? Color.accentColor.opacity(0.25) : Color.secondary.opacity(0.12))
+                            )
+                            .foregroundStyle(selected ? Color.accentColor : Color.primary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private func toggleModifier(_ keysym: UInt32) {
+        mouseButton = nil
+        if selectedModifiers.contains(keysym) {
+            selectedModifiers.remove(keysym)
+        } else {
+            selectedModifiers.insert(keysym)
+        }
+    }
+
+    // MARK: 主键
+
+    private var mainKeySection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("主键（单选；只选修饰键也可以）")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.secondary)
+            ForEach(VirtualKeyCatalog.sections.filter { $0.id != "modifiers" }) { section in
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(section.title)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    LazyVGrid(columns: keyColumns, spacing: 8) {
+                        ForEach(section.choices) { choice in
+                            let selected = mouseButton == nil && mainKey == choice.keysym
+                            Button {
+                                pickMainKey(choice.keysym)
+                            } label: {
+                                Text(choice.title)
+                                    .font(.system(size: 13, weight: selected ? .bold : .medium))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.6)
+                                    .frame(maxWidth: .infinity, minHeight: 38)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .fill(selected ? Color.accentColor.opacity(0.25) : Color.secondary.opacity(0.12))
+                                    )
+                                    .foregroundStyle(selected ? Color.accentColor : Color.primary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func pickMainKey(_ keysym: UInt32) {
+        mouseButton = nil
+        mainKey = (mainKey == keysym) ? nil : keysym
+    }
+
+    // MARK: 保存
+
+    private func apply() {
+        var item = original
+        if let mouse = mouseButton {
+            item.setMouseBinding(mouse)
+        } else {
+            let keys = VirtualKeyCatalog.canonicalCombo(modifiers: Array(selectedModifiers), key: mainKey)
+            if !keys.isEmpty {
+                item.setKeyBinding(keys)
+            }
+        }
+        item.applyShape(shape)
+        onApply(item)
     }
 }

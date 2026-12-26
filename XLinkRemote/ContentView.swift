@@ -224,7 +224,7 @@ struct ContentView: View {
             activeProtocol: activeProtocol,
             qdskConnection: qdskConnection,
             hostDrawsCursor: hostDrawsCursor,
-            showMouseButtons: settings.showMouseButtons,
+            virtualControlsEnabled: settings.virtualControlsEnabled,
             showVirtualJoystick: settings.showVirtualJoystick,
             showVirtualKeys: settings.showVirtualKeys,
             showKeyboardFloatButton: settings.showKeyboardFloatButton,
@@ -838,7 +838,7 @@ private struct FramebufferRepresentable: UIViewRepresentable {
     /// 被控端是否把指针合入画面（kCapCursorInFrame）。
     var hostDrawsCursor: Bool = false
     /// 画面上的悬浮控件开关：左右键 / 虚拟摇杆 / 虚拟按键 / 键盘悬浮钮。
-    var showMouseButtons: Bool = true
+    var virtualControlsEnabled: Bool = true
     var showVirtualJoystick: Bool = true
     var showVirtualKeys: Bool = true
     var showKeyboardFloatButton: Bool = true
@@ -903,6 +903,15 @@ private struct FramebufferRepresentable: UIViewRepresentable {
                                 height: size.height,
                                 scale: UIScreen.main.scale)
         }
+        // 滑动控视角：直连（QDSK）时有相对位移通道，拖动直接发 kind=5；
+        // VNC 没有对应消息，置 nil 让 FramebufferView 回退到绝对移动。
+        if self.activeProtocol == .qdsk, let qdsk = self.qdskConnection {
+            view.onRelativeMove = { [self] dx, dy in
+                qdsk.sendRelativeMove(dx: dx, dy: dy)
+            }
+        } else {
+            view.onRelativeMove = nil
+        }
     }
 
     func updateUIView(_ uiView: FramebufferView, context: Context) {
@@ -918,7 +927,7 @@ private struct FramebufferRepresentable: UIViewRepresentable {
         uiView.twoFingerTapIsRightClick = twoFingerTapIsRightClick
         uiView.touchpadMode = touchpadMode
         uiView.hostDrawsCursor = hostDrawsCursor
-        uiView.showMouseButtons = showMouseButtons
+        uiView.virtualControlsEnabled = virtualControlsEnabled
         uiView.showVirtualJoystick = showVirtualJoystick
         uiView.showVirtualKeys = showVirtualKeys
         uiView.showKeyboardFloatButton = showKeyboardFloatButton

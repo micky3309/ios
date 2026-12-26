@@ -450,11 +450,11 @@ struct PreferencePanel: View {
             }
 
             card {
-                toggleRow("显示左键 / 右键按钮",
-                          subtitle: "画面下方的两个鼠标键；按住拖动可移动位置，松手自动保存",
-                          isOn: $settings.showMouseButtons)
+                toggleRow("按键映射总开关",
+                          subtitle: "开：使用虚拟摇杆与虚拟按键（默认方案自带鼠标左/右键）。关：隐藏虚拟控件，触控板模式下显示旧版固定的左/右键按钮",
+                          isOn: $settings.virtualControlsEnabled)
                 rowDivider
-                noteRow("左/右键按钮、键盘悬浮按钮可以按住拖动调整位置，松手保存；虚拟摇杆与虚拟按键的布局在「虚拟按键」页的方案里编辑。")
+                noteRow("关闭总开关后：触控板模式会显示左/右两个固定鼠标按钮（可按住拖动调位置）；触屏模式点哪按哪，不需要额外鼠标键。虚拟控件的布局、形状、组合键与鼠标映射在「虚拟按键」页的方案里编辑。")
             }
         }
     }
@@ -469,7 +469,7 @@ struct PreferencePanel: View {
                           isOn: $settings.showVirtualJoystick)
                 rowDivider
                 toggleRow("虚拟按键",
-                          subtitle: "画面上的虚拟按键，数量、位置、大小与映射键由当前方案决定",
+                          subtitle: "画面上的虚拟按键，数量、位置、大小、形状与映射（键盘单键 / 组合键 / 鼠标键）由当前方案决定",
                           isOn: $settings.showVirtualKeys)
             }
 
@@ -498,7 +498,7 @@ struct PreferencePanel: View {
                 .padding(.vertical, 10)
                 .frame(minHeight: 44)
                 rowDivider
-                noteRow("布局编辑：远程画面可见但只读。拖动按键/摇杆移动位置；拖右下角圆点缩放；点右上角 × 删除；点按键更换映射键。顶栏可添加按键/摇杆，底栏切换摇杆映射（WASD / 方向键）。")
+                noteRow("布局编辑：远程画面可见但只读。拖动按键/摇杆移动位置；拖右下角圆点缩放（矩形可分别拖动调宽高）；点右上角 × 删除；点按键打开「按键设置」：换形状（方形/圆形/矩形）、映射键盘单键或组合键（如 Alt+1）或鼠标左/右/中键。顶栏可添加按键/摇杆，底栏切换摇杆映射（WASD / 方向键）。")
             }
 
             card {
