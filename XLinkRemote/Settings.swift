@@ -227,6 +227,14 @@ struct AppSettings: Equatable {
     /// every other preference because it belongs to the person, not the session:
     /// reconnecting re-sends it, which is the whole point of remembering it.
     var qualityMode: QualityMode
+    /// 画面上的左键 / 右键两个半透明按钮是否显示。
+    var showMouseButtons: Bool
+    /// 左下角虚拟摇杆（映射 WASD）是否显示。
+    var showVirtualJoystick: Bool
+    /// 右侧六个虚拟按键（Tab/Esc/F/E/回车/空格）是否显示。
+    var showVirtualKeys: Bool
+    /// 画面上的半透明键盘悬浮钮是否显示（轻点调起/收起系统键盘，可拖动）。
+    var showKeyboardFloatButton: Bool
 
     /// Bridge for call sites that only care whether the pointer is
     /// cursor-driven. Kept because `MouseMode` is the only stored form: a second
@@ -255,7 +263,11 @@ struct AppSettings: Equatable {
                            darkPointer: false,
                            invertWheelScroll: false,
                            frameZoom: 1.0,
-                           qualityMode: .quality)
+                           qualityMode: .quality,
+                           showMouseButtons: true,
+                           showVirtualJoystick: false,
+                           showVirtualKeys: false,
+                           showKeyboardFloatButton: true)
     }
 }
 
@@ -290,6 +302,10 @@ enum SettingsStore {
     /// The 画质/帧率 preset, as the enum's raw value. Absent means "never chosen",
     /// and the default is 画质优先 — the same default as the Android client.
     private static let qualityModeKey = "xlink.qualityMode"
+    private static let showMouseButtonsKey = "xlink.showMouseButtons"
+    private static let showVirtualJoystickKey = "xlink.showVirtualJoystick"
+    private static let showVirtualKeysKey = "xlink.showVirtualKeys"
+    private static let showKeyboardFloatButtonKey = "xlink.showKeyboardFloatButton"
 
     // Keychain coordinates for the optional saved password.
     private static let keychainService = "com.example.xlinkremote.password"
@@ -372,6 +388,18 @@ enum SettingsStore {
            let chosen = QualityMode(rawValue: raw) {
             settings.qualityMode = chosen
         }
+        if defaults.object(forKey: showMouseButtonsKey) != nil {
+            settings.showMouseButtons = defaults.bool(forKey: showMouseButtonsKey)
+        }
+        if defaults.object(forKey: showVirtualJoystickKey) != nil {
+            settings.showVirtualJoystick = defaults.bool(forKey: showVirtualJoystickKey)
+        }
+        if defaults.object(forKey: showVirtualKeysKey) != nil {
+            settings.showVirtualKeys = defaults.bool(forKey: showVirtualKeysKey)
+        }
+        if defaults.object(forKey: showKeyboardFloatButtonKey) != nil {
+            settings.showKeyboardFloatButton = defaults.bool(forKey: showKeyboardFloatButtonKey)
+        }
         return settings
     }
 
@@ -404,6 +432,10 @@ enum SettingsStore {
         defaults.set(settings.invertWheelScroll, forKey: invertWheelKey)
         defaults.set(settings.frameZoom, forKey: frameZoomKey)
         defaults.set(settings.qualityMode.rawValue, forKey: qualityModeKey)
+        defaults.set(settings.showMouseButtons, forKey: showMouseButtonsKey)
+        defaults.set(settings.showVirtualJoystick, forKey: showVirtualJoystickKey)
+        defaults.set(settings.showVirtualKeys, forKey: showVirtualKeysKey)
+        defaults.set(settings.showKeyboardFloatButton, forKey: showKeyboardFloatButtonKey)
 
         if settings.rememberPassword {
             savePassword(settings.password)

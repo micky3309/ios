@@ -222,8 +222,12 @@ struct ContentView: View {
             },
             connection: connection,
             activeProtocol: activeProtocol,
-                qdskConnection: qdskConnection,
-                hostDrawsCursor: hostDrawsCursor)
+            qdskConnection: qdskConnection,
+            hostDrawsCursor: hostDrawsCursor,
+            showMouseButtons: settings.showMouseButtons,
+            showVirtualJoystick: settings.showVirtualJoystick,
+            showVirtualKeys: settings.showVirtualKeys,
+            showKeyboardFloatButton: settings.showKeyboardFloatButton)
             .ignoresSafeArea()
             .overlay(alignment: .topLeading) {
                 // Deliberately stateless-looking: a small dot, no text, no hit
@@ -828,6 +832,11 @@ private struct FramebufferRepresentable: UIViewRepresentable {
     var qdskConnection: QDSKConnection?
     /// 被控端是否把指针合入画面（kCapCursorInFrame）。
     var hostDrawsCursor: Bool = false
+    /// 画面上的悬浮控件开关：左右键 / 虚拟摇杆 / 虚拟按键 / 键盘悬浮钮。
+    var showMouseButtons: Bool = true
+    var showVirtualJoystick: Bool = false
+    var showVirtualKeys: Bool = false
+    var showKeyboardFloatButton: Bool = true
 
     func makeUIView(context: Context) -> FramebufferView {
         let view = FramebufferView(frame: .zero)
@@ -902,6 +911,10 @@ private struct FramebufferRepresentable: UIViewRepresentable {
         uiView.twoFingerTapIsRightClick = twoFingerTapIsRightClick
         uiView.touchpadMode = touchpadMode
         uiView.hostDrawsCursor = hostDrawsCursor
+        uiView.showMouseButtons = showMouseButtons
+        uiView.showVirtualJoystick = showVirtualJoystick
+        uiView.showVirtualKeys = showVirtualKeys
+        uiView.showKeyboardFloatButton = showKeyboardFloatButton
         uiView.lookOnDrag = lookOnDrag
         uiView.lookSensitivity = lookSensitivity
         uiView.trackpadSensitivity = trackpadSensitivity

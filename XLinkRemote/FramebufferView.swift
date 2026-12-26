@@ -228,6 +228,30 @@ final class FramebufferView: UIView {
     private var padsPositioned = false
     private var backgroundObserver: NSObjectProtocol?
 
+    /// 虚拟摇杆（WASD）、虚拟按键（六键）、键盘悬浮钮：和左右键按钮一样都是画面上
+    /// 的悬浮控件，但各自独立处理触摸；位置在第一次布局时给默认值，拖动后记进
+    /// UserDefaults（摇杆固定在左下，不参与拖动）。
+    private lazy var joystick = makeJoystick()
+    private lazy var keyButtons: [VirtualKeyButton] = makeKeyButtons()
+    private lazy var keyboardFloat = makeKeyboardFloat()
+    private var controlsPositioned = false
+    private static let keyFloatKey = "xlink.keyFloatCenter"
+
+    /// 偏好的三个开关（左右键 / 虚拟摇杆 / 虚拟按键 / 键盘悬浮钮）。由 SwiftUI
+    /// 包装层在每次 body 求值时写入；只做显示/隐藏和释放还按着的键，不做布局重建。
+    var showMouseButtons: Bool = true {
+        didSet { if showMouseButtons != oldValue { updateControlVisibility() } }
+    }
+    var showVirtualJoystick: Bool = false {
+        didSet { if showVirtualJoystick != oldValue { updateControlVisibility() } }
+    }
+    var showVirtualKeys: Bool = false {
+        didSet { if showVirtualKeys != oldValue { updateControlVisibility() } }
+    }
+    var showKeyboardFloatButton: Bool = true {
+        didSet { if showKeyboardFloatButton != oldValue { updateControlVisibility() } }
+    }
+
     /// How the remote image is fitted into the view. Both modes use a single
     /// scale factor for x and y; see `DisplayScaling`.
     var displayScaling: DisplayScaling = .fit {
@@ -352,6 +376,11 @@ final class FramebufferView: UIView {
         // The two button pads sit on top of everything, including the picture.
         _ = leftPad
         _ = rightPad
+        // 虚拟摇杆 / 虚拟按键 / 键盘悬浮钮同样盖在画面上，默认按偏好隐藏。
+        _ = joystick
+        _ = keyButtons
+        _ = keyboardFloat
+        updateControlVisibility()
         // Backgrounding can cancel a touch without an ended phase; a button left
         // down on the host is unusable until it is released.
         backgroundObserver = NotificationCenter.default.addObserver(
@@ -359,7 +388,7 @@ final class FramebufferView: UIView {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.releasePads()
+            self?.releaseFloatingControls()
         }
     }
 
@@ -411,6 +440,7 @@ final class FramebufferView: UIView {
         keyboardProxy.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
         updateImageRect()
         positionPadsIfNeeded()
+        positionFloatingControlsIfNeeded()
         onLocalSize?(bounds.size)
     }
 
@@ -891,7 +921,7 @@ final class FramebufferView: UIView {
         rightButtonDown = false
         // The pads hold buttons of their own; a dropped connection has to clear
         // those too, not just the gesture-driven ones.
-        releasePads()
+        releaseFloatingControls()
         // Fire the zero mask unconditionally. If no button was held this is one
         // redundant 6-byte message the server ignores; if bookkeeping ever
         // drifted out of sync, it is the cheap message that unsticks the remote
@@ -949,6 +979,13 @@ final class FramebufferView: UIView {
         rightPad.releaseIfHeld()
     }
 
+    /// 左右键、虚拟摇杆、虚拟按键上所有还按着的键：断线、后台、离开画面时全部抬起。
+    private func releaseFloatingControls() {
+        releasePads()
+        joystick.releaseAll()
+        for button in keyButtons { button.releaseIfHeld() }
+    }
+
     private func positionPadsIfNeeded() {
         guard bounds.width > 0, bounds.height > 0 else { return }
         let size = Self.padSize
@@ -965,8 +1002,10 @@ final class FramebufferView: UIView {
             let insets = padInsets
             leftPad.center = CGPoint(x: insets.left + size / 2,
                                      y: bounds.height - insets.bottom - size / 2)
+            // 右下角 64pt 是悬浮菜单按钮（RemoteMenu，距边 20 + 44pt 圆）。右键按钮
+            // 默认放到它上方 100pt 处，两个默认位置不再重合；用户仍可各自拖动。
             rightPad.center = CGPoint(x: bounds.width - insets.right - size / 2,
-                                      y: bounds.height - insets.bottom - size / 2)
+                                      y: bounds.height - insets.bottom - 100)
             restorePadPosition(leftPad, key: Self.leftPadKey)
             restorePadPosition(rightPad, key: Self.rightPadKey)
         }
@@ -1001,21 +1040,136 @@ final class FramebufferView: UIView {
     }
 
     private func clampPad(_ pad: UIView) {
-        let half = pad.bounds.width / 2
+        clampControl(pad)
+    }
+
+    private func savePadPosition(_ pad: UIView) {
+        let key = pad === leftPad ? Self.leftPadKey : Self.rightPadKey
+        UserDefaults.standard.set("\(Int(pad.center.x)),\(Int(pad.center.y))", forKey: key)
+    }
+
+    // MARK: Floating controls (joystick / keys / keyboard button)
+
+    /// 显示/隐藏偏好设置里的悬浮控件；隐藏时把还按着的键抬起来。
+    private func updateControlVisibility() {
+        leftPad.isHidden = !showMouseButtons
+        rightPad.isHidden = !showMouseButtons
+        joystick.isHidden = !showVirtualJoystick
+        for button in keyButtons { button.isHidden = !showVirtualKeys }
+        keyboardFloat.isHidden = !showKeyboardFloatButton
+        if !showMouseButtons { releasePads() }
+        if !showVirtualJoystick { joystick.releaseAll() }
+        if !showVirtualKeys { for button in keyButtons { button.releaseIfHeld() } }
+    }
+
+    private func makeJoystick() -> VirtualJoystickView {
+        let stick = VirtualJoystickView(frame: .zero)
+        stick.onKey = { [weak self] keysym, down in
+            self?.onKey?(keysym, down)
+        }
+        addSubview(stick)
+        return stick
+    }
+
+    private func makeKeyButtons() -> [VirtualKeyButton] {
+        return VirtualKeyButton.specs.map { spec in
+            let button = VirtualKeyButton(spec: spec)
+            button.onPress = { [weak self] keysym in
+                self?.onKey?(keysym, true)
+            }
+            button.onRelease = { [weak self] keysym in
+                self?.onKey?(keysym, false)
+            }
+            button.onDragEnded = { button in
+                UserDefaults.standard.set("\(Int(button.center.x)),\(Int(button.center.y))",
+                                          forKey: button.positionKey)
+            }
+            addSubview(button)
+            return button
+        }
+    }
+
+    private func makeKeyboardFloat() -> KeyboardFloatButton {
+        let button = KeyboardFloatButton()
+        button.onTap = { [weak self] in
+            guard let self = self else { return }
+            self.setSoftwareKeyboardVisible(!self.isSoftwareKeyboardVisible)
+        }
+        button.onDragEnded = { button in
+            UserDefaults.standard.set("\(Int(button.center.x)),\(Int(button.center.y))",
+                                      forKey: FramebufferView.keyFloatKey)
+        }
+        addSubview(button)
+        return button
+    }
+
+    private func positionFloatingControlsIfNeeded() {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let insets = padInsets
+        if !controlsPositioned {
+            controlsPositioned = true
+
+            // 摇杆：左下角、左键按钮正上方。尺寸 140，左键按钮占底部 56。
+            let jSize = VirtualJoystickView.size
+            joystick.bounds = CGRect(x: 0, y: 0, width: jSize, height: jSize)
+            joystick.center = CGPoint(
+                x: insets.left + 12 + jSize / 2,
+                y: bounds.height - insets.bottom - Self.padSize - 12 - jSize / 2)
+
+            // 键盘悬浮钮：默认底部居中。
+            let kSize = KeyboardFloatButton.size
+            keyboardFloat.bounds = CGRect(x: 0, y: 0, width: kSize, height: kSize)
+            keyboardFloat.center = CGPoint(
+                x: bounds.midX,
+                y: bounds.height - insets.bottom - 12 - kSize / 2)
+            restoreControlPosition(keyboardFloat, key: Self.keyFloatKey)
+
+            // 虚拟按键：右侧 2 列 × 3 行，放在右键按钮上方。
+            let keySize = VirtualKeyButton.size
+            let gap: CGFloat = 10
+            let rightColX = bounds.width - insets.right - 14 - keySize / 2
+            let leftColX = rightColX - keySize - gap
+            let colX = [leftColX, rightColX]
+            let keysBottom = bounds.height - insets.bottom - 100 - Self.padSize / 2 - 12
+            let rowY = [keysBottom - keySize / 2 - 2 * (keySize + gap),
+                        keysBottom - keySize / 2 - (keySize + gap),
+                        keysBottom - keySize / 2]
+            for (index, button) in keyButtons.enumerated() {
+                button.bounds = CGRect(x: 0, y: 0, width: keySize, height: keySize)
+                let col = index % 2
+                let row = index / 2
+                button.center = CGPoint(x: colX[col], y: rowY[min(row, rowY.count - 1)])
+                restoreControlPosition(button, key: button.positionKey)
+            }
+        }
+        clampControl(joystick)
+        clampControl(keyboardFloat)
+        for button in keyButtons { clampControl(button) }
+    }
+
+    private func restoreControlPosition(_ control: UIView, key: String) {
+        if let raw = UserDefaults.standard.string(forKey: key) {
+            let parts = raw.split(separator: ",")
+            if parts.count == 2,
+               let x = Double(String(parts[0]).trimmingCharacters(in: .whitespaces)),
+               let y = Double(String(parts[1]).trimmingCharacters(in: .whitespaces)) {
+                control.center = CGPoint(x: x, y: y)
+            }
+        }
+        clampControl(control)
+    }
+
+    private func clampControl(_ control: UIView) {
+        let half = control.bounds.width / 2
         let insets = padInsets
         guard bounds.width > half * 2, bounds.height > half * 2 else { return }
         let minX = insets.left + half
         let maxX = max(minX, bounds.width - insets.right - half)
         let minY = insets.top + half
         let maxY = max(minY, bounds.height - insets.bottom - half)
-        pad.center = CGPoint(
-            x: min(max(pad.center.x, minX), maxX),
-            y: min(max(pad.center.y, minY), maxY))
-    }
-
-    private func savePadPosition(_ pad: UIView) {
-        let key = pad === leftPad ? Self.leftPadKey : Self.rightPadKey
-        UserDefaults.standard.set("\(Int(pad.center.x)),\(Int(pad.center.y))", forKey: key)
+        control.center = CGPoint(
+            x: min(max(control.center.x, minX), maxX),
+            y: min(max(control.center.y, minY), maxY))
     }
 
     // MARK: Hardware keyboard
@@ -1206,11 +1360,12 @@ final class KeyRelayTextField: UITextField {
 
 extension FramebufferView: UIGestureRecognizerDelegate {
 
-    /// The button pads own their touches. Without this a drag that started on a
-    /// pad would also move the cursor and click the picture underneath it.
+    /// 悬浮控件（左右键、虚拟摇杆、虚拟按键、键盘悬浮钮）各自处理触摸：落在
+    /// 它们上的触摸不能再变成光标拖动或点击画面。
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                            shouldReceive touch: UITouch) -> Bool {
-        return !(touch.view is MouseButtonPad)
+        guard let touched = touch.view else { return true }
+        return !(touched is FloatingControlView)
     }
 
     /// In trackpad mode the press-and-drag and the swipe have to compose: one
@@ -1234,7 +1389,7 @@ extension FramebufferView: UIGestureRecognizerDelegate {
 /// of furniture, and a drag that fired clicks on the way across the screen would
 /// be unusable. Whichever path ends the touch, the release is sent — a lost
 /// release leaves the host stuck with the button down.
-final class MouseButtonPad: UIView {
+final class MouseButtonPad: UIView, FloatingControlView {
 
     static let idleAlpha: CGFloat = 0.4
     static let pressedAlpha: CGFloat = 0.8

@@ -119,7 +119,10 @@ struct PreferencePanel: View {
         static let maxWidth: CGFloat = 520
         static let margin: CGFloat = 12
         static let narrowMax: CGFloat = 400
-        static let railWidth: CGFloat = 68
+        // 96：左栏原本 68pt，去掉 6pt×2 内边距与 7pt×2 项内边距后内容区只剩
+        // 42pt，放不下 18pt 图标 + 间距 + 两个汉字的标题，标题被压成省略号。
+        // 96pt 给标题留出完整宽度（"画面""控制"等再加粗也不折行）。
+        static let railWidth: CGFloat = 96
         static let stripHeight: CGFloat = 44
         static let headerHeight: CGFloat = 44
         static let rowInset: CGFloat = 14
@@ -238,7 +241,7 @@ struct PreferencePanel: View {
     // MARK: - Two structures
 
     /// 宽屏：左栏五个一级项，等分高度（安卓 v53 的坑：竖排 icon 在上、字在下的
-    /// 项在横屏 ~250pt 可用高时会被切掉，所以这里一律横排 icon + 12pt 字）。
+    /// 项在横屏 ~250pt 可用高时会被切掉，所以这里一律横排 icon + 13pt 字）。
     private var rail: some View {
         VStack(spacing: 4) {
             ForEach(SettingsPage.allCases) { item in
@@ -257,16 +260,16 @@ struct PreferencePanel: View {
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: item.symbol)
-                    .font(.system(size: 15, weight: .medium))
+                    .font(.system(size: 16, weight: .medium))
                     .frame(width: 18)
                     .opacity(selected ? 1 : 0.8)
                 Text(item.title)
-                    .font(.system(size: 12, weight: selected ? .bold : .regular))
+                    .font(.system(size: 13, weight: selected ? .bold : .regular))
                     .lineLimit(1)
-                    .minimumScaleFactor(0.75)
+                    .minimumScaleFactor(0.85)
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 7)
+            .padding(.horizontal, 6)
             .padding(.vertical, 3)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
@@ -395,9 +398,17 @@ struct PreferencePanel: View {
             }
 
             card {
-                disabledRow("虚拟摇杆", why: "iOS 没有悬浮键层，摇杆走系统手势，暂不支持")
+                toggleRow("虚拟摇杆",
+                          subtitle: "左下角摇杆：按住拖动 = 向被控端发送 WASD 方向键（斜向可同时按）",
+                          isOn: $settings.showVirtualJoystick)
                 rowDivider
-                disabledRow("游戏模式", why: "需要会话内的渲染管线开关，iOS 端暂不支持")
+                toggleRow("虚拟按键",
+                          subtitle: "右侧 Tab / Esc / F / E / 回车 / 空格 六个按键，可按住、可拖动位置",
+                          isOn: $settings.showVirtualKeys)
+                rowDivider
+                toggleRow("键盘悬浮按钮",
+                          subtitle: "画面上的半透明小圆钮：轻点调起/收起系统键盘，拖动可移动位置",
+                          isOn: $settings.showKeyboardFloatButton)
             }
         }
     }
@@ -413,9 +424,11 @@ struct PreferencePanel: View {
             }
 
             card {
-                disabledRow("编辑按键布局", why: "iOS 用系统键盘面板（会话内悬浮键条），没有可拖动的键层")
+                toggleRow("显示左键 / 右键按钮",
+                          subtitle: "画面下方的两个鼠标键；按住拖动可移动位置，松手自动保存",
+                          isOn: $settings.showMouseButtons)
                 rowDivider
-                noteRow("连上后，会话里的键条上有 Ctrl / Alt / Esc / Tab 等常用键。")
+                noteRow("左/右键按钮、虚拟按键、键盘悬浮按钮都可以直接按住拖动调整位置，松手保存；虚拟摇杆固定在左下角。")
             }
         }
     }
