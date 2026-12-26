@@ -32,6 +32,8 @@ jobs:
   # P4 再把它链进 App。
   build-go-xcframework:
     runs-on: macos-15-intel
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -51,12 +53,18 @@ jobs:
           gomobile version
 
       - name: Build XtunDirect.xcframework
-        working-directory: qtun-go
         run: |
-          mkdir -p ../build-xcframework
-          # -target=ios 同时产 device(arm64) 与模拟器 slice，合成 XCFramework。
-          gomobile bind -target=ios -o ../build-xcframework/XtunDirect.xcframework ./mobile/xtundirect
-          find ../build-xcframework -maxdepth 4 -type f | head -40
+          set -o pipefail
+          mkdir -p ci-logs build-xcframework
+          # -target=ios 在 gomobile 里会自动加上 iossimulator（device arm64 +
+          # 模拟器），输出 XCFramework。前缀固定成 XtunDirect，Swift 侧调用名
+          # 就是 XtunDirectStart / XtunDirectStop / XtunDirectStatus。
+          ( cd qtun-go && gomobile bind -v -target=ios -prefix XtunDirect \
+              -o ../build-xcframework/XtunDirect.xcframework ./mobile/xtundirect ) 2>&1 \
+            | tee ci-logs/go-xcframework.log
+          status=${PIPESTATUS[0]}
+          find build-xcframework -maxdepth 4 -type f | head -40 || true
+          exit "$status"
 
       - name: Dump generated headers
         run: |
@@ -74,6 +82,22 @@ jobs:
           path: build-xcframework/XtunDirect.xcframework
           retention-days: 30
           if-no-files-found: error
+
+      - name: Publish the failing Go log to the go-logs branch
+        if: failure()
+        run: |
+          set -euo pipefail
+          LOG=ci-logs/go-xcframework.log
+          [ -f "$LOG" ] || { echo "no go log to publish"; exit 0; }
+          tail -600 "$LOG" > /tmp/go-xcframework-tail.log
+          git config user.name  "ci-bot"
+          git config user.email "ci-bot@users.noreply.github.com"
+          git checkout --orphan go-logs-tmp 2>/dev/null || git checkout go-logs-tmp
+          git rm -rf . --quiet 2>/dev/null || true
+          cp /tmp/go-xcframework-tail.log go-xcframework.log
+          git add -f go-xcframework.log
+          git commit -m "ci: go xcframework log for $GITHUB_SHA"
+          git push --force origin HEAD:go-logs
 
   build:
     # macos-15-intel, NOT macos-latest.
