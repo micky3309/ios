@@ -227,7 +227,8 @@ struct ContentView: View {
             showMouseButtons: settings.showMouseButtons,
             showVirtualJoystick: settings.showVirtualJoystick,
             showVirtualKeys: settings.showVirtualKeys,
-            showKeyboardFloatButton: settings.showKeyboardFloatButton)
+            showKeyboardFloatButton: settings.showKeyboardFloatButton,
+            virtualProfile: settings.activeVirtualProfile)
             .ignoresSafeArea()
             .overlay(alignment: .topLeading) {
                 // Deliberately stateless-looking: a small dot, no text, no hit
@@ -359,6 +360,7 @@ struct ContentView: View {
             // Straight to the layer. The CGImage is immutable and was copied on
             // the network queue, so handing it to the view is safe.
             self.frameImage = image
+            RemoteFrameHub.shared.update(image: image)
         }
 
         connection.onDesktopSize = { [self] width, height in
@@ -575,6 +577,7 @@ struct ContentView: View {
         // must not change dialect underneath itself.
         activeProtocol = settings.remoteProtocol
         frameImage = nil
+        RemoteFrameHub.shared.clear()
         framebufferSize = .zero
 
         switch activeProtocol {
@@ -670,6 +673,7 @@ struct ContentView: View {
 
         channel.onFrame = { [self] image in
             self.frameImage = image
+            RemoteFrameHub.shared.update(image: image)
         }
 
         channel.onDesktopSize = { [self] width, height in
@@ -696,6 +700,7 @@ struct ContentView: View {
         connectionState = .idle
         qdskState = .idle
         frameImage = nil
+        RemoteFrameHub.shared.clear()
         framebufferSize = .zero
         connectedAt = nil
         stats = RFBStats()
@@ -837,6 +842,8 @@ private struct FramebufferRepresentable: UIViewRepresentable {
     var showVirtualJoystick: Bool = true
     var showVirtualKeys: Bool = true
     var showKeyboardFloatButton: Bool = true
+    /// 当前启用的虚拟按键方案（布局编辑器用同一份定义）。
+    var virtualProfile: VirtualControlProfile? = nil
 
     func makeUIView(context: Context) -> FramebufferView {
         let view = FramebufferView(frame: .zero)
@@ -915,6 +922,7 @@ private struct FramebufferRepresentable: UIViewRepresentable {
         uiView.showVirtualJoystick = showVirtualJoystick
         uiView.showVirtualKeys = showVirtualKeys
         uiView.showKeyboardFloatButton = showKeyboardFloatButton
+        uiView.virtualProfile = virtualProfile
         uiView.lookOnDrag = lookOnDrag
         uiView.lookSensitivity = lookSensitivity
         uiView.trackpadSensitivity = trackpadSensitivity

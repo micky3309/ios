@@ -228,14 +228,29 @@ final class FramebufferView: UIView {
     private var padsPositioned = false
     private var backgroundObserver: NSObjectProtocol?
 
-    /// 虚拟摇杆（WASD）、虚拟按键（六键）、键盘悬浮钮：和左右键按钮一样都是画面上
-    /// 的悬浮控件，但各自独立处理触摸；位置在第一次布局时给默认值，拖动后记进
-    /// UserDefaults（摇杆固定在左下，不参与拖动）。
-    private lazy var joystick = makeJoystick()
-    private lazy var keyButtons: [VirtualKeyButton] = makeKeyButtons()
+    /// 虚拟摇杆 / 虚拟按键来自「虚拟按键方案」（设置 → 虚拟按键里管理，布局编辑器
+    /// 里可视化调整）；键盘悬浮钮独立存在。它们和左右键按钮一样是画面上的悬浮
+    /// 控件，各自独立处理触摸；按方案里的归一化坐标在布局时摆放，画面尺寸变化时
+    /// 重新按比例摆放。
+    private var joystick: VirtualJoystickView?
+    private var keyButtons: [VirtualKeyButton] = []
+    private var appliedVirtualProfile: VirtualControlProfile?
     private lazy var keyboardFloat = makeKeyboardFloat()
     private var controlsPositioned = false
+    private var lastControlLayoutSize: CGSize = .zero
     private static let keyFloatKey = "xlink.keyFloatCenter"
+
+    /// 当前启用的虚拟按键方案（由 SwiftUI 包装层写入；nil 表示用默认方案）。
+    /// 方案变化（换方案、编辑器里改位置/大小/按键/重命名）时重建悬浮控件。
+    var virtualProfile: VirtualControlProfile? {
+        didSet {
+            if virtualProfile != oldValue { applyVirtualProfile() }
+        }
+    }
+    /// 布局编辑界面打开期间：隐藏并释放虚拟摇杆/按键，避免在编辑器里误触按键。
+    var controlsEditing: Bool = false {
+        didSet { if controlsEditing != oldValue { updateControlVisibility() } }
+    }
 
     /// 偏好的三个开关（左右键 / 虚拟摇杆 / 虚拟按键 / 键盘悬浮钮）。由 SwiftUI
     /// 包装层在每次 body 求值时写入；只做显示/隐藏和释放还按着的键，不做布局重建。
@@ -377,8 +392,7 @@ final class FramebufferView: UIView {
         _ = leftPad
         _ = rightPad
         // 虚拟摇杆 / 虚拟按键 / 键盘悬浮钮同样盖在画面上，默认按偏好隐藏。
-        _ = joystick
-        _ = keyButtons
+        applyVirtualProfile()
         _ = keyboardFloat
         updateControlVisibility()
         // Backgrounding can cancel a touch without an ended phase; a button left
@@ -982,7 +996,7 @@ final class FramebufferView: UIView {
     /// 左右键、虚拟摇杆、虚拟按键上所有还按着的键：断线、后台、离开画面时全部抬起。
     private func releaseFloatingControls() {
         releasePads()
-        joystick.releaseAll()
+        joystick?.releaseAll()
         for button in keyButtons { button.releaseIfHeld() }
     }
 
@@ -1052,18 +1066,20 @@ final class FramebufferView: UIView {
 
     /// 显示/隐藏偏好设置里的悬浮控件；隐藏时把还按着的键抬起来。
     private func updateControlVisibility() {
+        let hideVirtual = controlsEditing
         leftPad.isHidden = !showMouseButtons
         rightPad.isHidden = !showMouseButtons
-        joystick.isHidden = !showVirtualJoystick
-        for button in keyButtons { button.isHidden = !showVirtualKeys }
+        joystick?.isHidden = !showVirtualJoystick || hideVirtual
+        for button in keyButtons { button.isHidden = !showVirtualKeys || hideVirtual }
         keyboardFloat.isHidden = !showKeyboardFloatButton
         if !showMouseButtons { releasePads() }
-        if !showVirtualJoystick { joystick.releaseAll() }
-        if !showVirtualKeys { for button in keyButtons { button.releaseIfHeld() } }
+        if !showVirtualJoystick || hideVirtual { joystick?.releaseAll() }
+        if !showVirtualKeys || hideVirtual { for button in keyButtons { button.releaseIfHeld() } }
     }
 
-    private func makeJoystick() -> VirtualJoystickView {
+    private func makeJoystick(mapping: JoystickMapping) -> VirtualJoystickView {
         let stick = VirtualJoystickView(frame: .zero)
+        stick.mapping = mapping
         stick.onKey = { [weak self] keysym, down in
             self?.onKey?(keysym, down)
         }
@@ -1071,22 +1087,36 @@ final class FramebufferView: UIView {
         return stick
     }
 
-    private func makeKeyButtons() -> [VirtualKeyButton] {
-        return VirtualKeyButton.specs.map { spec in
-            let button = VirtualKeyButton(spec: spec)
+    /// 按当前启用的方案重建虚拟摇杆/虚拟按键（先释放旧控件上按着的键）。
+    private func applyVirtualProfile() {
+        let profile = virtualProfile ?? VirtualControlProfile.makeDefault()
+        joystick?.releaseAll()
+        joystick?.removeFromSuperview()
+        joystick = nil
+        for button in keyButtons {
+            button.releaseIfHeld()
+            button.removeFromSuperview()
+        }
+        keyButtons = []
+
+        if let item = profile.joystick {
+            joystick = makeJoystick(mapping: item.mapping)
+        }
+        for item in profile.buttons {
+            let button = VirtualKeyButton(item: item)
             button.onPress = { [weak self] keysym in
                 self?.onKey?(keysym, true)
             }
             button.onRelease = { [weak self] keysym in
                 self?.onKey?(keysym, false)
             }
-            button.onDragEnded = { button in
-                UserDefaults.standard.set("\(Int(button.center.x)),\(Int(button.center.y))",
-                                          forKey: button.positionKey)
-            }
             addSubview(button)
-            return button
+            keyButtons.append(button)
         }
+        appliedVirtualProfile = profile
+        controlsPositioned = false
+        updateControlVisibility()
+        setNeedsLayout()
     }
 
     private func makeKeyboardFloat() -> KeyboardFloatButton {
@@ -1106,15 +1136,12 @@ final class FramebufferView: UIView {
     private func positionFloatingControlsIfNeeded() {
         guard bounds.width > 0, bounds.height > 0 else { return }
         let insets = padInsets
-        if !controlsPositioned {
+        let sizeChanged = bounds.size != lastControlLayoutSize
+        if !controlsPositioned || sizeChanged {
             controlsPositioned = true
-
-            // 摇杆：左下角、左键按钮正上方。尺寸 140，左键按钮占底部 56。
-            let jSize = VirtualJoystickView.size
-            joystick.bounds = CGRect(x: 0, y: 0, width: jSize, height: jSize)
-            joystick.center = CGPoint(
-                x: insets.left + 12 + jSize / 2,
-                y: bounds.height - insets.bottom - Self.padSize - 12 - jSize / 2)
+            lastControlLayoutSize = bounds.size
+            let profile = appliedVirtualProfile ?? VirtualControlProfile.makeDefault()
+            let shortSide = min(bounds.width, bounds.height)
 
             // 键盘悬浮钮：默认底部居中。
             let kSize = KeyboardFloatButton.size
@@ -1124,25 +1151,28 @@ final class FramebufferView: UIView {
                 y: bounds.height - insets.bottom - 12 - kSize / 2)
             restoreControlPosition(keyboardFloat, key: Self.keyFloatKey)
 
-            // 虚拟按键：右侧 2 列 × 3 行，放在右键按钮上方。
-            let keySize = VirtualKeyButton.size
-            let gap: CGFloat = 10
-            let rightColX = bounds.width - insets.right - 14 - keySize / 2
-            let leftColX = rightColX - keySize - gap
-            let colX = [leftColX, rightColX]
-            let keysBottom = bounds.height - insets.bottom - 100 - Self.padSize / 2 - 12
-            let rowY = [keysBottom - keySize / 2 - 2 * (keySize + gap),
-                        keysBottom - keySize / 2 - (keySize + gap),
-                        keysBottom - keySize / 2]
-            for (index, button) in keyButtons.enumerated() {
-                button.bounds = CGRect(x: 0, y: 0, width: keySize, height: keySize)
-                let col = index % 2
-                let row = index / 2
-                button.center = CGPoint(x: colX[col], y: rowY[min(row, rowY.count - 1)])
-                restoreControlPosition(button, key: button.positionKey)
+            // 虚拟摇杆：按方案里的归一化中心与尺寸摆放。
+            if let item = profile.joystick, let stick = joystick {
+                let side = max(EditorMetrics.minJoystickSide,
+                               min(CGFloat(item.size) * shortSide, shortSide * 0.5))
+                stick.bounds = CGRect(x: 0, y: 0, width: side, height: side)
+                stick.center = CGPoint(x: CGFloat(item.x) * bounds.width,
+                                       y: CGFloat(item.y) * bounds.height)
+                stick.mapping = item.mapping
+            }
+
+            // 虚拟按键：按方案里的归一化中心与尺寸摆放（顺序与方案一致）。
+            for (index, button) in keyButtons.enumerated() where index < profile.buttons.count {
+                let item = profile.buttons[index]
+                let side = max(EditorMetrics.minButtonSide,
+                               min(CGFloat(item.size) * shortSide, shortSide * 0.4))
+                button.bounds = CGRect(x: 0, y: 0, width: side, height: side)
+                button.center = CGPoint(x: CGFloat(item.x) * bounds.width,
+                                        y: CGFloat(item.y) * bounds.height)
+                button.apply(item: item)
             }
         }
-        clampControl(joystick)
+        if let stick = joystick { clampControl(stick) }
         clampControl(keyboardFloat)
         for button in keyButtons { clampControl(button) }
     }

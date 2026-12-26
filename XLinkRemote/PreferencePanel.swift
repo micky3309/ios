@@ -41,6 +41,7 @@ import SwiftUI
 enum SettingsPage: String, CaseIterable, Identifiable {
     case controls
     case keys
+    case virtualKeys
     case display
     case device
     case app
@@ -51,6 +52,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         switch self {
         case .controls: return "操控"
         case .keys: return "按键"
+        case .virtualKeys: return "虚拟按键"
         case .display: return "显示"
         case .device: return "设备"
         case .app: return "应用"
@@ -62,6 +64,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         switch self {
         case .controls: return "computermouse"
         case .keys: return "keyboard"
+        case .virtualKeys: return "gamecontroller"
         case .display: return "rectangle.on.rectangle"
         case .device: return "waveform.path.ecg"
         case .app: return "gearshape"
@@ -112,6 +115,12 @@ struct PreferencePanel: View {
     @State private var page: SettingsPage = .controls
     /// 断开连接不可逆（会话直接没了，要重新输地址和口令），所以走一次确认。
     @State private var confirmDisconnect = false
+    /// 正在布局编辑的方案 id（全屏编辑器以 cover 呈现，覆盖住当前设置面板）。
+    @State private var editingProfileID: UUID?
+    /// 重命名弹窗的状态。
+    @State private var renamingProfile = false
+    @State private var renameTargetID: UUID?
+    @State private var renameDraft = ""
 
     /// 尺寸口径与安卓一致（dp 在 iOS 上按 pt 用）：面板最大 520、四边留 12；
     /// 可用宽 < 400 时顶部横条，否则左栏。
@@ -153,12 +162,34 @@ struct PreferencePanel: View {
         }
         .onAppear { page = .controls }
         .accessibilityAddTraits(.isModal)
+        .fullScreenCover(item: Binding(
+            get: { editingProfileID.map { EditingTarget(id: $0) } },
+            set: { editingProfileID = $0?.id }
+        )) { target in
+            if let index = settings.virtualProfiles.firstIndex(where: { $0.id == target.id }) {
+                VirtualLayoutEditor(profile: $settings.virtualProfiles[index])
+            }
+        }
+        .alert("重命名方案", isPresented: $renamingProfile) {
+            TextField("方案名称", text: $renameDraft)
+            Button("确定") { applyRename() }
+            Button("取消", role: .cancel) {
+                renameTargetID = nil
+                renameDraft = ""
+            }
+        } message: {
+            Text("给这套虚拟按键方案起个名字")
+        }
         .confirmationDialog("断开当前连接？", isPresented: $confirmDisconnect, titleVisibility: .visible) {
             Button("断开连接", role: .destructive) { session?.onDisconnect() }
             Button("取消", role: .cancel) {}
         } message: {
             Text("断开后要重新填地址和口令才能再连。")
         }
+    }
+
+    private struct EditingTarget: Identifiable {
+        let id: UUID
     }
 
     // MARK: - Chrome
@@ -342,6 +373,7 @@ struct PreferencePanel: View {
                 switch page {
                 case .controls: controlsPage
                 case .keys: keysPage
+                case .virtualKeys: virtualKeysPage
                 case .display: displayPage
                 case .device: devicePage
                 case .app: appPage
@@ -398,17 +430,11 @@ struct PreferencePanel: View {
             }
 
             card {
-                toggleRow("虚拟摇杆",
-                          subtitle: "左下角摇杆：按住拖动 = 向被控端发送 WASD 方向键（斜向可同时按）",
-                          isOn: $settings.showVirtualJoystick)
-                rowDivider
-                toggleRow("虚拟按键",
-                          subtitle: "右侧 Tab / Esc / F / E / 回车 / 空格 六个按键，可按住、可拖动位置",
-                          isOn: $settings.showVirtualKeys)
-                rowDivider
                 toggleRow("键盘悬浮按钮",
                           subtitle: "画面上的半透明小圆钮：轻点调起/收起系统键盘，拖动可移动位置",
                           isOn: $settings.showKeyboardFloatButton)
+                rowDivider
+                noteRow("虚拟摇杆与虚拟按键在「虚拟按键」页按方案管理（位置、大小、映射键都可编辑）。")
             }
         }
     }
@@ -428,9 +454,168 @@ struct PreferencePanel: View {
                           subtitle: "画面下方的两个鼠标键；按住拖动可移动位置，松手自动保存",
                           isOn: $settings.showMouseButtons)
                 rowDivider
-                noteRow("左/右键按钮、虚拟按键、键盘悬浮按钮都可以直接按住拖动调整位置，松手保存；虚拟摇杆固定在左下角。")
+                noteRow("左/右键按钮、键盘悬浮按钮可以按住拖动调整位置，松手保存；虚拟摇杆与虚拟按键的布局在「虚拟按键」页的方案里编辑。")
             }
         }
+    }
+
+    // MARK: 虚拟按键
+
+    private var virtualKeysPage: some View {
+        VStack(spacing: XTheme.Space.s) {
+            card {
+                toggleRow("虚拟摇杆",
+                          subtitle: "画面上的摇杆：按住拖动，按所在扇区发送对应方向键并高亮该扇区",
+                          isOn: $settings.showVirtualJoystick)
+                rowDivider
+                toggleRow("虚拟按键",
+                          subtitle: "画面上的虚拟按键，数量、位置、大小与映射键由当前方案决定",
+                          isOn: $settings.showVirtualKeys)
+            }
+
+            card {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("当前启用方案")
+                            .font(.system(size: 15))
+                            .foregroundStyle(XTheme.textPrimary)
+                        Text("\(settings.activeVirtualProfile.name) · \(settings.activeVirtualProfile.summary)")
+                            .font(.system(size: 12))
+                            .foregroundStyle(XTheme.textSecondary)
+                            .lineLimit(2)
+                    }
+                    Spacer(minLength: 8)
+                    Button("编辑布局") {
+                        editingProfileID = settings.activeVirtualProfile.id
+                    }
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(XTheme.accent)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(Capsule().fill(XTheme.accent.opacity(0.15)))
+                }
+                .padding(.horizontal, Metrics.rowInset)
+                .padding(.vertical, 10)
+                .frame(minHeight: 44)
+                rowDivider
+                noteRow("布局编辑：远程画面可见但只读。拖动按键/摇杆移动位置；拖右下角圆点缩放；点右上角 × 删除；点按键更换映射键。顶栏可添加按键/摇杆，底栏切换摇杆映射（WASD / 方向键）。")
+            }
+
+            card {
+                ForEach(settings.virtualProfiles) { profile in
+                    profileRow(profile)
+                    if profile.id != settings.virtualProfiles.last?.id {
+                        rowDivider
+                    }
+                }
+                rowDivider
+                Button {
+                    addProfile()
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "plus.circle.fill")
+                        Text("新建方案")
+                            .font(.system(size: 15, weight: .semibold))
+                        Spacer(minLength: 0)
+                    }
+                    .foregroundStyle(XTheme.accent)
+                    .padding(.horizontal, Metrics.rowInset)
+                    .padding(.vertical, 10)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func profileRow(_ profile: VirtualControlProfile) -> some View {
+        let isActive = settings.activeVirtualProfileID == profile.id.uuidString
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Button {
+                    settings.activeVirtualProfileID = profile.id.uuidString
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: isActive ? "largecircle.fill.circle" : "circle")
+                            .font(.system(size: 18))
+                            .foregroundStyle(isActive ? XTheme.accent : XTheme.textSecondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(profile.name)
+                                .font(.system(size: 15, weight: isActive ? .semibold : .regular))
+                                .foregroundStyle(XTheme.textPrimary)
+                                .lineLimit(1)
+                            Text((isActive ? "使用中 · " : "") + profile.summary)
+                                .font(.system(size: 12))
+                                .foregroundStyle(XTheme.textSecondary)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                Spacer(minLength: 6)
+                Button("编辑") {
+                    editingProfileID = profile.id
+                }
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(XTheme.accent)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Capsule().fill(XTheme.accent.opacity(0.12)))
+                .buttonStyle(.plain)
+            }
+            HStack(spacing: 10) {
+                Button {
+                    renameTargetID = profile.id
+                    renameDraft = profile.name
+                    renamingProfile = true
+                } label: {
+                    Label("重命名", systemImage: "pencil")
+                        .font(.system(size: 12))
+                        .foregroundStyle(XTheme.textSecondary)
+                }
+                .buttonStyle(.plain)
+                Spacer(minLength: 0)
+                Button {
+                    deleteProfile(profile)
+                } label: {
+                    Label("删除", systemImage: "trash")
+                        .font(.system(size: 12))
+                        .foregroundStyle(settings.virtualProfiles.count > 1 ? Color.red.opacity(0.85) : XTheme.textSecondary.opacity(0.4))
+                }
+                .buttonStyle(.plain)
+                .disabled(settings.virtualProfiles.count <= 1)
+            }
+        }
+        .padding(.horizontal, Metrics.rowInset)
+        .padding(.vertical, 10)
+    }
+
+    private func addProfile() {
+        var copy = settings.activeVirtualProfile
+        copy.id = UUID()
+        copy.name = "方案 \(settings.virtualProfiles.count + 1)"
+        settings.virtualProfiles.append(copy)
+        settings.activeVirtualProfileID = copy.id.uuidString
+    }
+
+    private func deleteProfile(_ profile: VirtualControlProfile) {
+        guard settings.virtualProfiles.count > 1 else { return }
+        settings.virtualProfiles.removeAll { $0.id == profile.id }
+        if settings.activeVirtualProfileID == profile.id.uuidString,
+           let first = settings.virtualProfiles.first {
+            settings.activeVirtualProfileID = first.id.uuidString
+        }
+    }
+
+    private func applyRename() {
+        let name = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let id = renameTargetID, !name.isEmpty,
+           let index = settings.virtualProfiles.firstIndex(where: { $0.id == id }) {
+            settings.virtualProfiles[index].name = String(name.prefix(24))
+        }
+        renameTargetID = nil
+        renameDraft = ""
     }
 
     // MARK: 显示

@@ -2,14 +2,15 @@
 //  VirtualControls.swift
 //  XLinkRemote
 //
-//  画面上的悬浮触控控件：虚拟摇杆（映射 WASD）、虚拟按键（Tab/Esc/F/E/回车/空格），
-//  以及一键调起/收起键盘的半透明悬浮按钮。左右键按钮（MouseButtonPad）在
-//  FramebufferView.swift 里，与这里共用 FloatingControlView 标记协议。
+//  画面上的悬浮触控控件：虚拟摇杆（按角度分四个扇区，映射 WASD 或方向键）、
+//  虚拟按键（由「虚拟按键方案」决定数量/位置/大小/映射键），以及一键调起/收起
+//  键盘的半透明悬浮按钮。左右键按钮（MouseButtonPad）在 FramebufferView.swift 里，
+//  与这里共用 FloatingControlView 标记协议。
 //
 //  这些控件都是独立 UIView，各自处理触摸：
-//  - 摇杆按住拖动产生方向键（斜向可同时按两个键），松手全部释放；
-//  - 虚拟按键按下发送键按下、松开发送抬起；拖动超过 8pt 变成「移动按钮位置」，
-//    不会误发按键；一个按键一个 UIView，所以可以同时按住多个；
+//  - 摇杆按住拖动：摇杆本体进入哪个扇区就按哪个方向键，扇区会稍稍亮起，松手释放；
+//  - 虚拟按键按下发送键按下、松开发送抬起；一个按键一个 UIView，可以同时按住多个；
+//    位置与大小由当前启用的「虚拟按键方案」决定（在设置里编辑，运行时不拖动）；
 //  - 键盘悬浮钮轻点 = 切换系统键盘，拖动 = 调位置；
 //  - FramebufferView 的手势识别器通过 FloatingControlView 排除落在控件上的触摸，
 //    所以操作控件不会同时移动远端光标。
@@ -22,39 +23,77 @@ protocol FloatingControlView: AnyObject {}
 
 // MARK: - 虚拟摇杆
 
-/// 虚拟摇杆：按住/拖动，按方向发送 WASD 键。斜向支持两键同按。
+/// 虚拟摇杆：按角度均分四部分（上/右/下/左），按住拖动时按所在扇区发送对应键。
 final class VirtualJoystickView: UIView, FloatingControlView {
 
-    static let size: CGFloat = 140
-    static let knobSize: CGFloat = 56
+    static let size: CGFloat = 168
+    static let knobSize: CGFloat = 60
+    /// 距离中心超过半径的这个比例才触发方向，避免轻微抖动误触。
+    private static let deadZoneRatio: CGFloat = 0.35
+
+    /// 映射方案：WASD 或方向键。可在方案里修改。
+    var mapping: JoystickMapping = .wasd {
+        didSet {
+            guard mapping != oldValue else { return }
+            updateSectorLabels()
+            refreshHighlight()
+        }
+    }
 
     /// 方向键回调（keysym, down）。FramebufferView → ContentView 的 onKey 路由到当前连接。
     var onKey: ((UInt32, Bool) -> Void)?
 
-    private let knob = UIView()
-    private var held: Set<UInt32> = []
-    private var knobOffset: CGPoint = .zero
+    private enum Sector: Int, CaseIterable {
+        case up, right, down, left
+    }
 
-    /// X11 keysym：w/a/s/d（小写即可，QDSK 的映射会转成 VK_W…）。
-    private static let keyW: UInt32 = 0x77
-    private static let keyA: UInt32 = 0x61
-    private static let keyS: UInt32 = 0x73
-    private static let keyD: UInt32 = 0x64
+    private let ringLayer = CAShapeLayer()
+    private let baseLayer = CAShapeLayer()
+    private let sectorLayer = CAShapeLayer()
+    private let knob = UIView()
+    private var sectorLabels: [Sector: UILabel] = [:]
+
+    private var activeSector: Sector?
+    private var heldKey: UInt32?
+    private var knobOffset: CGPoint = .zero
+    private weak var trackedTouch: UITouch?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        backgroundColor = UIColor.white.withAlphaComponent(0.10)
-        layer.cornerRadius = Self.size / 2
-        layer.borderWidth = 1
-        layer.borderColor = UIColor.white.withAlphaComponent(0.45).cgColor
-        alpha = 0.65
+        backgroundColor = .clear
         isMultipleTouchEnabled = false
-        knob.backgroundColor = UIColor.white.withAlphaComponent(0.35)
+
+        baseLayer.fillColor = UIColor.white.withAlphaComponent(0.10).cgColor
+        layer.addSublayer(baseLayer)
+
+        sectorLayer.fillColor = UIColor.white.withAlphaComponent(0.30).cgColor
+        sectorLayer.strokeColor = UIColor.white.withAlphaComponent(0.55).cgColor
+        sectorLayer.lineWidth = 1
+        sectorLayer.opacity = 0
+        layer.addSublayer(sectorLayer)
+
+        ringLayer.fillColor = UIColor.clear.cgColor
+        ringLayer.strokeColor = UIColor.white.withAlphaComponent(0.50).cgColor
+        ringLayer.lineWidth = 1
+        layer.addSublayer(ringLayer)
+
+        knob.backgroundColor = UIColor.white.withAlphaComponent(0.38)
         knob.layer.cornerRadius = Self.knobSize / 2
         knob.layer.borderWidth = 1
-        knob.layer.borderColor = UIColor.white.withAlphaComponent(0.85).cgColor
+        knob.layer.borderColor = UIColor.white.withAlphaComponent(0.9).cgColor
         knob.isUserInteractionEnabled = false
         addSubview(knob)
+
+        for sector in Sector.allCases {
+            let label = UILabel()
+            label.textColor = UIColor.white.withAlphaComponent(0.8)
+            label.font = .systemFont(ofSize: 13, weight: .semibold)
+            label.textAlignment = .center
+            label.isUserInteractionEnabled = false
+            addSubview(label)
+            sectorLabels[sector] = label
+        }
+        updateSectorLabels()
     }
 
     required init?(coder: NSCoder) {
@@ -63,8 +102,31 @@ final class VirtualJoystickView: UIView, FloatingControlView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        let side = min(bounds.width, bounds.height)
+        let circle = CGRect(
+            x: (bounds.width - side) / 2,
+            y: (bounds.height - side) / 2,
+            width: side,
+            height: side)
+        baseLayer.frame = bounds
+        baseLayer.path = UIBezierPath(ovalIn: circle).cgPath
+        ringLayer.frame = bounds
+        ringLayer.path = UIBezierPath(ovalIn: circle.insetBy(dx: 0.75, dy: 0.75)).cgPath
+        sectorLayer.frame = bounds
+
         knob.bounds = CGRect(x: 0, y: 0, width: Self.knobSize, height: Self.knobSize)
         knob.center = CGPoint(x: bounds.midX + knobOffset.x, y: bounds.midY + knobOffset.y)
+
+        let radius = side / 2
+        for (sector, label) in sectorLabels {
+            let direction = unitVector(for: sector)
+            let reach = radius * 0.68
+            label.sizeToFit()
+            label.center = CGPoint(
+                x: bounds.midX + direction.x * reach,
+                y: bounds.midY + direction.y * reach)
+        }
+        refreshHighlight()
     }
 
     override func didMoveToWindow() {
@@ -72,109 +134,186 @@ final class VirtualJoystickView: UIView, FloatingControlView {
         if window == nil { releaseAll() }
     }
 
-    /// 结束触摸、失去窗口或被隐藏时释放所有按住的键，并把摇杆回中。
+    /// 结束触摸、失去窗口或被隐藏时释放按住的键，并把摇杆回中、去掉高亮。
     func releaseAll() {
+        if let key = heldKey {
+            heldKey = nil
+            onKey?(key, false)
+        }
+        activeSector = nil
+        trackedTouch = nil
         knobOffset = .zero
+        refreshHighlight()
         setNeedsLayout()
-        for key in held { onKey?(key, false) }
-        held.removeAll()
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let touch = touches.first else { return }
+        guard trackedTouch == nil, let touch = touches.first else { return }
+        trackedTouch = touch
         update(touch: touch)
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let touch = touches.first else { return }
+        guard let touch = touches.first, touch === trackedTouch else { return }
         update(touch: touch)
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let touch = touches.first, touch === trackedTouch else { return }
         releaseAll()
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let touch = touches.first, touch === trackedTouch else { return }
         releaseAll()
+    }
+
+    // MARK: 几何
+
+    private func unitVector(for sector: Sector) -> CGPoint {
+        switch sector {
+        case .up: return CGPoint(x: 0, y: -1)
+        case .right: return CGPoint(x: 1, y: 0)
+        case .down: return CGPoint(x: 0, y: 1)
+        case .left: return CGPoint(x: -1, y: 0)
+        }
+    }
+
+    private func keysym(for sector: Sector) -> UInt32 {
+        let keys = mapping.keys
+        switch sector {
+        case .up: return keys.up
+        case .right: return keys.right
+        case .down: return keys.down
+        case .left: return keys.left
+        }
+    }
+
+    private func updateSectorLabels() {
+        let keys = mapping.keys
+        func text(_ keysym: UInt32, fallback: String) -> String {
+            let known = VirtualKeyCatalog.title(for: keysym)
+            return known == String(format: "0x%X", keysym) ? fallback : known
+        }
+        sectorLabels[.up]?.text = text(keys.up, fallback: "↑")
+        sectorLabels[.down]?.text = text(keys.down, fallback: "↓")
+        sectorLabels[.left]?.text = text(keys.left, fallback: "←")
+        sectorLabels[.right]?.text = text(keys.right, fallback: "→")
+    }
+
+    /// 角度均分：以中心为原点，右/下/左/上各占 90°（边界线为两条对角线）。
+    private func sector(for offset: CGPoint, radius: CGFloat) -> Sector? {
+        let distance = (offset.x * offset.x + offset.y * offset.y).squareRoot()
+        guard distance >= radius * Self.deadZoneRatio else { return nil }
+        let angle = atan2(offset.y, offset.x)
+        let eighth = CGFloat.pi / 4
+        if angle >= -eighth && angle < eighth { return .right }
+        if angle >= eighth && angle < 3 * eighth { return .down }
+        if angle < -eighth && angle >= -3 * eighth { return .up }
+        return .left
     }
 
     private func update(touch: UITouch) {
         let location = touch.location(in: self)
         let dx = location.x - bounds.midX
         let dy = location.y - bounds.midY
-        let maxRadius = max(1, bounds.width / 2 - Self.knobSize / 2 - 4)
+        let radius = max(1, min(bounds.width, bounds.height) / 2)
+        let maxRadius = max(1, radius - Self.knobSize / 2 - 4)
         let distance = (dx * dx + dy * dy).squareRoot()
         let scale = distance > maxRadius ? maxRadius / distance : 1
         knobOffset = CGPoint(x: dx * scale, y: dy * scale)
         knob.center = CGPoint(x: bounds.midX + knobOffset.x, y: bounds.midY + knobOffset.y)
 
-        let u = knobOffset.x / maxRadius
-        let v = knobOffset.y / maxRadius
-        let dead: CGFloat = 0.35
-        var wanted: Set<UInt32> = []
-        if u > dead { wanted.insert(Self.keyD) }
-        if u < -dead { wanted.insert(Self.keyA) }
-        if v > dead { wanted.insert(Self.keyS) }
-        if v < -dead { wanted.insert(Self.keyW) }
-        for key in held.subtracting(wanted) { onKey?(key, false) }
-        for key in wanted.subtracting(held) { onKey?(key, true) }
-        held = wanted
+        let wanted = sector(for: CGPoint(x: dx, y: dy), radius: radius)
+        guard wanted != activeSector else { return }
+
+        if let key = heldKey {
+            heldKey = nil
+            onKey?(key, false)
+        }
+        activeSector = wanted
+        if let wanted = wanted {
+            let key = keysym(for: wanted)
+            heldKey = key
+            onKey?(key, true)
+        }
+        refreshHighlight()
+    }
+
+    private func refreshHighlight() {
+        guard let active = activeSector, bounds.width > 0 else {
+            sectorLayer.opacity = 0
+            sectorLayer.path = nil
+            for (sector, label) in sectorLabels {
+                label.textColor = UIColor.white.withAlphaComponent(0.8)
+                _ = sector
+            }
+            return
+        }
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        let r = min(bounds.width, bounds.height) / 2 - 1.5
+        let eighth = CGFloat.pi / 4
+        let start: CGFloat
+        let end: CGFloat
+        switch active {
+        case .right:
+            start = -eighth; end = eighth
+        case .down:
+            start = eighth; end = 3 * eighth
+        case .left:
+            start = 3 * eighth; end = 5 * eighth
+        case .up:
+            start = -3 * eighth; end = -eighth
+        }
+        let path = UIBezierPath()
+        path.move(to: center)
+        path.addArc(withCenter: center, radius: r, startAngle: start, endAngle: end, clockwise: true)
+        path.close()
+        sectorLayer.path = path.cgPath
+        sectorLayer.opacity = 1
+        for (sector, label) in sectorLabels {
+            label.textColor = sector == active
+                ? UIColor.white
+                : UIColor.white.withAlphaComponent(0.8)
+        }
     }
 }
 
 // MARK: - 虚拟按键
 
-/// 一个虚拟按键的定义。id 用于把拖动后的位置记进 UserDefaults。
-struct VirtualKeySpec {
-    let id: String
-    let title: String
-    let keysym: UInt32
-}
-
-/// 可拖动、可长按的虚拟按键：按下发键按下，松开发键抬起；拖动超过 8pt 则变成
-/// 移动按钮位置（不会误发按键）。一个按键一个 UIView，这样不同按键可以同时按住。
+/// 可按住、可长按的虚拟按键：按下发键按下，松开发键抬起。
+/// 位置、大小、映射键来自「虚拟按键方案」；参数在设置里的布局编辑界面调整，
+/// 运行时按钮本身不拖动（避免与按下发键冲突）。
 final class VirtualKeyButton: UIView, FloatingControlView {
 
     static let size: CGFloat = 56
 
-    /// 默认的六个键（2 列 × 3 行，顺序即布局顺序：0 行左上、1 行右上、2 行左中…）。
-    static let specs: [VirtualKeySpec] = [
-        VirtualKeySpec(id: "tab", title: "Tab", keysym: InputMapper.Keysym.tab),
-        VirtualKeySpec(id: "esc", title: "Esc", keysym: InputMapper.Keysym.escape),
-        VirtualKeySpec(id: "f", title: "F", keysym: 0x66),
-        VirtualKeySpec(id: "e", title: "E", keysym: 0x65),
-        VirtualKeySpec(id: "enter", title: "回车", keysym: InputMapper.Keysym.return),
-        VirtualKeySpec(id: "space", title: "空格", keysym: 0x20)
-    ]
-
-    let spec: VirtualKeySpec
-    var positionKey: String { return "xlink.keyBtn.\(spec.id)Center" }
+    let itemID: UUID
+    private(set) var keysym: UInt32
+    var title: String
     var onPress: ((UInt32) -> Void)?
     var onRelease: ((UInt32) -> Void)?
-    var onDragEnded: ((VirtualKeyButton) -> Void)?
 
     private let titleLabel = UILabel()
     private var held = false
-    private var dragging = false
-    private var touchStart: CGPoint = .zero
-    private var centerStart: CGPoint = .zero
-    private let dragSlop: CGFloat = 8
     private static let idleAlpha: CGFloat = 0.38
     private static let pressedAlpha: CGFloat = 0.8
 
-    init(spec: VirtualKeySpec) {
-        self.spec = spec
+    init(item: VirtualButtonItem) {
+        self.itemID = item.id
+        self.keysym = item.keysym
+        self.title = item.title
         super.init(frame: .zero)
         backgroundColor = UIColor.white.withAlphaComponent(0.2)
-        layer.cornerRadius = Self.size * 0.26
         layer.borderWidth = 1
         layer.borderColor = UIColor.white.withAlphaComponent(0.6).cgColor
         alpha = Self.idleAlpha
         isMultipleTouchEnabled = false
-        titleLabel.text = spec.title
+        titleLabel.text = title
         titleLabel.textColor = UIColor.white
-        titleLabel.font = .systemFont(ofSize: spec.title.count >= 3 ? 14 : 18, weight: .semibold)
         titleLabel.textAlignment = .center
+        titleLabel.adjustsFontSizeToFitWidth = true
+        titleLabel.minimumScaleFactor = 0.4
         titleLabel.isUserInteractionEnabled = false
         addSubview(titleLabel)
     }
@@ -183,52 +322,44 @@ final class VirtualKeyButton: UIView, FloatingControlView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    /// 方案编辑后（换键/改标题）更新按钮显示。连接期间一般不变，但保持同步。
+    func apply(item: VirtualButtonItem) {
+        keysym = item.keysym
+        title = item.title
+        titleLabel.text = title
+        setNeedsLayout()
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
-        titleLabel.frame = bounds
+        layer.cornerRadius = bounds.width * 0.26
+        let side = bounds.width
+        let count = title.count
+        let fontSize: CGFloat
+        if count >= 4 {
+            fontSize = max(11, side * 0.22)
+        } else if count >= 3 {
+            fontSize = max(12, side * 0.26)
+        } else {
+            fontSize = max(14, side * 0.34)
+        }
+        titleLabel.font = .systemFont(ofSize: fontSize, weight: .semibold)
+        titleLabel.frame = bounds.insetBy(dx: 3, dy: 3)
     }
 
     /// 连接断开/页面离开时把还按着的键抬起来。
     func releaseIfHeld() {
         let wasHeld = held
         held = false
-        dragging = false
         alpha = Self.idleAlpha
-        if wasHeld { onRelease?(spec.keysym) }
+        if wasHeld { onRelease?(keysym) }
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let touch = touches.first else { return }
+        guard !held else { return }
         held = true
-        dragging = false
         alpha = Self.pressedAlpha
-        touchStart = touch.location(in: superview)
-        centerStart = center
-        onPress?(spec.keysym)
-    }
-
-    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let touch = touches.first, let parent = superview else { return }
-        let location = touch.location(in: parent)
-        if !dragging {
-            let dx = location.x - touchStart.x
-            let dy = location.y - touchStart.y
-            guard (dx * dx + dy * dy).squareRoot() > dragSlop else { return }
-            dragging = true
-            // 拖动是「搬家」不是「按住」：先把已按下的键抬起来。
-            if held {
-                held = false
-                onRelease?(spec.keysym)
-            }
-        }
-        alpha = Self.pressedAlpha
-        let half = bounds.width / 2
-        let margin: CGFloat = 4
-        center = CGPoint(
-            x: min(max(centerStart.x + (location.x - touchStart.x), half + margin),
-                   max(half + margin, parent.bounds.width - half - margin)),
-            y: min(max(centerStart.y + (location.y - touchStart.y), half + margin),
-                   max(half + margin, parent.bounds.height - half - margin)))
+        onPress?(keysym)
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -242,12 +373,8 @@ final class VirtualKeyButton: UIView, FloatingControlView {
     private func finish() {
         if held {
             held = false
-            onRelease?(spec.keysym)
-        }
-        alpha = Self.idleAlpha
-        if dragging {
-            dragging = false
-            onDragEnded?(self)
+            alpha = Self.idleAlpha
+            onRelease?(keysym)
         }
     }
 }

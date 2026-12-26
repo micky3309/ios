@@ -235,6 +235,20 @@ struct AppSettings: Equatable {
     var showVirtualKeys: Bool
     /// 画面上的半透明键盘悬浮钮是否显示（轻点调起/收起系统键盘，可拖动）。
     var showKeyboardFloatButton: Bool
+    /// 虚拟按键方案列表（虚拟按键 + 可选摇杆），默认给两套；在「设置 → 虚拟按键」
+    /// 里选择、添加、重命名、删除，并在布局编辑界面里调整位置/大小/映射键。
+    var virtualProfiles: [VirtualControlProfile]
+    /// 当前启用的方案 id（`UUID.uuidString` 形式，方便持久化）。
+    var activeVirtualProfileID: String
+
+    /// 当前启用的方案；找不到时回退到第一套（理论上不会发生，防御损坏数据）。
+    var activeVirtualProfile: VirtualControlProfile {
+        if let id = UUID(uuidString: activeVirtualProfileID),
+           let match = virtualProfiles.first(where: { $0.id == id }) {
+            return match
+        }
+        return virtualProfiles.first ?? VirtualControlProfile.makeDefault()
+    }
 
     /// Bridge for call sites that only care whether the pointer is
     /// cursor-driven. Kept because `MouseMode` is the only stored form: a second
@@ -267,7 +281,10 @@ struct AppSettings: Equatable {
                            showMouseButtons: true,
                            showVirtualJoystick: true,
                            showVirtualKeys: true,
-                           showKeyboardFloatButton: true)
+                           showKeyboardFloatButton: true,
+                           virtualProfiles: [VirtualControlProfile.makeDefault(),
+                                              VirtualControlProfile.makeArrows()],
+                           activeVirtualProfileID: VirtualControlProfile.makeDefault().id.uuidString)
     }
 }
 
@@ -306,6 +323,8 @@ enum SettingsStore {
     private static let showVirtualJoystickKey = "xlink.showVirtualJoystick"
     private static let showVirtualKeysKey = "xlink.showVirtualKeys"
     private static let showKeyboardFloatButtonKey = "xlink.showKeyboardFloatButton"
+    private static let virtualProfilesKey = "xlink.virtualProfiles"
+    private static let activeVirtualProfileKey = "xlink.activeVirtualProfileID"
 
     // Keychain coordinates for the optional saved password.
     private static let keychainService = "com.example.xlinkremote.password"
@@ -400,6 +419,17 @@ enum SettingsStore {
         if defaults.object(forKey: showKeyboardFloatButtonKey) != nil {
             settings.showKeyboardFloatButton = defaults.bool(forKey: showKeyboardFloatButtonKey)
         }
+        if let data = defaults.data(forKey: virtualProfilesKey),
+           let decoded = try? JSONDecoder().decode([VirtualControlProfile].self, from: data),
+           !decoded.isEmpty {
+            settings.virtualProfiles = decoded
+        }
+        if let id = defaults.string(forKey: activeVirtualProfileKey),
+           settings.virtualProfiles.contains(where: { $0.id.uuidString == id }) {
+            settings.activeVirtualProfileID = id
+        } else if let first = settings.virtualProfiles.first {
+            settings.activeVirtualProfileID = first.id.uuidString
+        }
         return settings
     }
 
@@ -436,6 +466,10 @@ enum SettingsStore {
         defaults.set(settings.showVirtualJoystick, forKey: showVirtualJoystickKey)
         defaults.set(settings.showVirtualKeys, forKey: showVirtualKeysKey)
         defaults.set(settings.showKeyboardFloatButton, forKey: showKeyboardFloatButtonKey)
+        if let data = try? JSONEncoder().encode(settings.virtualProfiles) {
+            defaults.set(data, forKey: virtualProfilesKey)
+        }
+        defaults.set(settings.activeVirtualProfileID, forKey: activeVirtualProfileKey)
 
         if settings.rememberPassword {
             savePassword(settings.password)
