@@ -191,6 +191,11 @@ type DirectHello struct {
 	FP string `json:"fp"`
 	// Version 是访客内核版本，仅用于日志与排障。
 	Version string `json:"version,omitempty"`
+	// LocalCandidates 是访客本机的局域网地址候选（"ip:port"，IPv4）。
+	// 两端同处一个校园/公司网段时，经公网映射的 UDP 打洞常被对称
+	// NAT 拦掉，但内网地址往往可以直达；服务端只做格式校验与转发，
+	// 不解析也不探测这些地址。
+	LocalCandidates []string `json:"local_candidates,omitempty"`
 }
 
 // DirectAnswer 是服务端对 DirectHello 的答复。
@@ -213,6 +218,8 @@ type DirectAnswer struct {
 	SelfPort uint16 `json:"self_port,omitempty"`
 	// Candidates 是被控端的候选端口窗（NAT 端口预测）。
 	Candidates []uint16 `json:"candidates,omitempty"`
+	// PeerLocalCandidates 是被控端本机的局域网地址候选（由 DirectReady 带来）。
+	PeerLocalCandidates []string `json:"peer_local_candidates,omitempty"`
 	// BudgetMs 是打洞预算（毫秒）；0 = 用默认值。
 	BudgetMs int `json:"budget_ms,omitempty"`
 }
@@ -230,6 +237,8 @@ type DirectPrepare struct {
 	PeerPort uint16 `json:"peer_port"`
 	// Candidates 是访客的候选端口窗（NAT 端口预测）。
 	Candidates []uint16 `json:"candidates,omitempty"`
+	// PeerLocalCandidates 是访客本机的局域网地址候选（由 DirectHello 带来）。
+	PeerLocalCandidates []string `json:"peer_local_candidates,omitempty"`
 	// FP 是访客打洞证书的指纹。
 	FP string `json:"fp"`
 	// BudgetMs 是打洞预算（毫秒）。
@@ -246,4 +255,6 @@ type DirectReady struct {
 	Reason   string `json:"reason,omitempty"`
 	// FP 是被控端打洞证书的指纹。
 	FP string `json:"fp,omitempty"`
+	// LocalCandidates 是被控端本机的局域网地址候选（"ip:port"，IPv4）。
+	LocalCandidates []string `json:"local_candidates,omitempty"`
 }

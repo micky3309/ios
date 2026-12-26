@@ -40,6 +40,9 @@ struct ContentView: View {
     @State private var fallbackProvider: XtunTicketProvider?
     /// 直连建立后每 2 秒查询内核状态，发现内核退出/回退就切回中继。
     @State private var directWatchdog: Task<Void, Never>?
+    /// 被控端是否把鼠标指针画进了视频帧（FT_CAPS 的 kCapCursorInFrame）。
+    /// 为 true 时隐藏本地叠加的光标箭头，避免屏幕上出现两个鼠标。
+    @State private var hostDrawsCursor = false
     @State private var connectionState: RFBConnectionState = .idle
     @State private var logLines: [String] = []
     @State private var frameImage: CGImage?
@@ -135,7 +138,9 @@ struct ContentView: View {
             // 画质与帧率 is the one setting that also acts on the live session.
             // `setQualityMode` holds the value until the host has granted the
             // capability, so calling it while disconnected just stores it.
-            qdskConnection?.setQualityMode(newValue.qualityMode)
+            // 经 QTGW 中继时按上限发送（xtunTunnel 非 nil 即中继隧道）。
+            qdskConnection?.setQualityMode(newValue.qualityMode,
+                                          relayCapped: xtunTunnel != nil)
         }
     }
 
@@ -217,7 +222,8 @@ struct ContentView: View {
             },
             connection: connection,
             activeProtocol: activeProtocol,
-            qdskConnection: qdskConnection)
+                qdskConnection: qdskConnection,
+                hostDrawsCursor: hostDrawsCursor)
             .ignoresSafeArea()
             .overlay(alignment: .topLeading) {
                 // Deliberately stateless-looking: a small dot, no text, no hit
@@ -611,7 +617,8 @@ struct ContentView: View {
         channel.connect(QDSKConfiguration(host: host,
                                           port: settings.port,
                                           code: code,
-                                          qualityMode: settings.qualityMode))
+                                          qualityMode: settings.qualityMode,
+                                          relayCapped: xtunTunnel != nil))
     }
 
     /// Returns the QDSK connection, creating and wiring it on first use.
@@ -645,6 +652,7 @@ struct ContentView: View {
                 self.connectedAt = nil
                 self.qdskStats = QDSKStats()
                 self.destination = nil
+                self.hostDrawsCursor = false
             case .connected:
                 if self.connectedAt == nil { self.connectedAt = Date() }
             default:
@@ -666,6 +674,11 @@ struct ContentView: View {
 
         channel.onLog = { [self] message in
             self.appendLog(message)
+        }
+
+        channel.onCapabilities = { [self] granted in
+            // 主队列回调：被控端把指针合入画面时隐藏本地光标层。
+            self.hostDrawsCursor = granted.contains(.cursorInFrame)
         }
 
         qdskConnection = channel
@@ -813,6 +826,8 @@ private struct FramebufferRepresentable: UIViewRepresentable {
     /// virtual keys, absolute-only vs also-relative pointer moves) and a common
     /// denominator would silently drop the buttons and wheel this client needs.
     var qdskConnection: QDSKConnection?
+    /// 被控端是否把指针合入画面（kCapCursorInFrame）。
+    var hostDrawsCursor: Bool = false
 
     func makeUIView(context: Context) -> FramebufferView {
         let view = FramebufferView(frame: .zero)
@@ -886,6 +901,7 @@ private struct FramebufferRepresentable: UIViewRepresentable {
 
         uiView.twoFingerTapIsRightClick = twoFingerTapIsRightClick
         uiView.touchpadMode = touchpadMode
+        uiView.hostDrawsCursor = hostDrawsCursor
         uiView.lookOnDrag = lookOnDrag
         uiView.lookSensitivity = lookSensitivity
         uiView.trackpadSensitivity = trackpadSensitivity

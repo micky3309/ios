@@ -146,6 +146,15 @@ final class FramebufferView: UIView {
     /// mode -- in `trackpad` mode a drag already moves the cursor, which is the
     /// same thing the look mode is for.
     var lookOnDrag: Bool = false
+    /// True when the host reported `kCapCursorInFrame`: the system pointer is
+    /// already composited into the video frames (DXGI display mode 3), so the
+    /// local overlay arrow must stay hidden or two cursors show at once.
+    var hostDrawsCursor: Bool = false {
+        didSet {
+            guard hostDrawsCursor != oldValue else { return }
+            updateCursorLayer()
+        }
+    }
 
     /// Travel multipliers. Games and desktops want different pointer speeds, and
     /// without a multiplier the only way to change speed is to change how far the
@@ -537,7 +546,7 @@ final class FramebufferView: UIView {
     }
 
     private func updateCursorLayer() {
-        guard cursorDriven,
+        guard cursorDriven, !hostDrawsCursor,
               let point = cursorPoint,
               let location = viewPoint(forFramebuffer: point) else {
             cursorLayer.isHidden = true

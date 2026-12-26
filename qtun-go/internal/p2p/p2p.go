@@ -287,8 +287,23 @@ func Dial(ctx context.Context, tr *quic.Transport, id *Identity, peer net.Addr, 
 // 必须校验来源地址：这个 socket 同时在承载机房链路与探针，任何别的源
 // 都可能是反射/串台，直接丢弃重等。
 func Listen(ctx context.Context, tr *quic.Transport, id *Identity, peer net.Addr, wantFP string) (*Carrier, error) {
+	if peer == nil {
+		return nil, errors.New("p2p: 缺少对端地址，拒绝接受打洞连接")
+	}
+	return ListenAny(ctx, tr, id, []net.Addr{peer}, wantFP)
+}
+
+// ListenAny 与 Listen 相同，但允许来自 peers 中任意一个地址的 QUIC 连接。
+//
+// 用于被控端同时给出公网映射与局域网候选的场景：访客可能从任意一个
+// 候选地址打进来（内网直连或 NAT 打洞成功），来源校验对候选集合放行，
+// 证书指纹仍按 wantFP 强制固定。
+func ListenAny(ctx context.Context, tr *quic.Transport, id *Identity, peers []net.Addr, wantFP string) (*Carrier, error) {
 	if wantFP == "" {
 		return nil, errors.New("p2p: 缺少对端证书指纹，拒绝接受打洞连接")
+	}
+	if len(peers) == 0 {
+		return nil, errors.New("p2p: 缺少对端候选地址，拒绝接受打洞连接")
 	}
 	ln, err := tr.Listen(id.serverConfig(), quicConfig())
 	if err != nil {
@@ -301,7 +316,14 @@ func Listen(ctx context.Context, tr *quic.Transport, id *Identity, peer net.Addr
 		if err != nil {
 			return nil, fmt.Errorf("p2p: 等待对端打洞连接失败: %w", err)
 		}
-		if !sameAddr(conn.RemoteAddr(), peer) {
+		allowed := false
+		for _, peer := range peers {
+			if sameAddr(conn.RemoteAddr(), peer) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
 			_ = conn.CloseWithError(0, "not the punched peer")
 			continue
 		}

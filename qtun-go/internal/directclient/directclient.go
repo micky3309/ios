@@ -182,10 +182,28 @@ func Start(ctx context.Context, cfg Config) (*Client, error) {
 	sctx, scancel := context.WithTimeout(ctx, timeout)
 	defer scancel()
 
+	// 0. 解析服务端地址（决定本地 socket 绑回环还是通配）。
+	serverAddr, err := net.ResolveUDPAddr("udp", cfg.Server)
+	if err != nil {
+		return nil, &Error{Stage: "config", Reason: "服务端地址不合法", Err: err}
+	}
+	serverName := cfg.ServerName
+	if serverName == "" {
+		serverName = serverAddr.IP.String()
+	}
+
 	// 1. 一个 UDP socket 承载信令 QUIC、打洞探针和最终直连 QUIC（与被控端
 	//    「打洞 mux 与持久控制连接共享同一个 UDP transport」同理：服务端
 	//    从这条连接观察到的公网映射才和打洞源端口一致）。
-	udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	//
+	// 服务端在回环（单测/本机联调）时只绑 127.0.0.1，避免 Windows 防火墙
+	// 按新生成的测试可执行文件路径反复弹「允许访问」；生产连公网服务器时
+	// 仍绑 0.0.0.0，才能拿到本机各网卡的局域网候选。
+	bindIP := net.IPv4zero
+	if serverAddr.IP != nil && serverAddr.IP.IsLoopback() {
+		bindIP = net.IPv4(127, 0, 0, 1)
+	}
+	udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: bindIP, Port: 0})
 	if err != nil {
 		return nil, &Error{Stage: "signaling", Reason: "绑定本地 UDP 失败", Err: err}
 	}
@@ -202,23 +220,18 @@ func Start(ctx context.Context, cfg Config) (*Client, error) {
 	}
 
 	// 2. 连服务端直连信令口（ALPN qtun-direct/1），pin 服务端证书指纹。
-	serverAddr, err := net.ResolveUDPAddr("udp", cfg.Server)
-	if err != nil {
-		cleanup()
-		return nil, &Error{Stage: "config", Reason: "服务端地址不合法", Err: err}
-	}
-	serverName := cfg.ServerName
-	if serverName == "" {
-		serverName = serverAddr.IP.String()
-	}
 	log.Infof("直连内核启动: server=%s service_id=%d 总时限=%s", cfg.Server, cfg.ServiceID, timeout)
 
+	// 本机 UDP socket 的本地端口 + 本机局域网 IPv4 地址 = 局域网候选。
+	// 同校园网/同网段时对端可以直接打到这个地址，不依赖 NAT 打洞。
+	selfLocal := p2p.LocalCandidates(udp.LocalAddr().(*net.UDPAddr).Port)
 	hello := proto.DirectHello{
-		Ticket:  cfg.Ticket,
-		FP:      idv.FP,
-		Version: Version + " " + cfg.Version,
+		Ticket:          cfg.Ticket,
+		FP:              idv.FP,
+		Version:         Version + " " + cfg.Version,
+		LocalCandidates: selfLocal,
 	}
-	ans, sigConn, err := directHello(sctx, tr, serverAddr, cfg.ServerName, cfg.ServerFP, hello)
+	ans, sigConn, err := directHello(sctx, tr, serverAddr, serverName, cfg.ServerFP, hello)
 	if err != nil {
 		cleanup()
 		return nil, err
@@ -256,6 +269,24 @@ func Start(ctx context.Context, cfg Config) (*Client, error) {
 		cleanup2()
 		return nil, &Error{Stage: "punch", Reason: "候选地址剔除本端映射后为空"}
 	}
+	// 对端的局域网候选（DirectReady → 服务端转发到 DirectAnswer）。
+	beforeLocal := len(addrs)
+	addrs = p2p.AppendCandidateAddrs(addrs, ans.PeerLocalCandidates)
+	// 自己的局域网候选也不能进目标列表：同机测试或地址重合时会打到自己。
+	if len(selfLocal) > 0 {
+		own := make(map[string]struct{}, len(selfLocal))
+		for _, s := range selfLocal {
+			own[s] = struct{}{}
+		}
+		f := addrs[:0]
+		for _, a := range addrs {
+			if _, isOwn := own[a.String()]; isOwn {
+				continue
+			}
+			f = append(f, a)
+		}
+		addrs = f
+	}
 	budget := defaultBudget
 	if ans.BudgetMs > 0 {
 		budget = time.Duration(ans.BudgetMs) * time.Millisecond
@@ -265,8 +296,8 @@ func Start(ctx context.Context, cfg Config) (*Client, error) {
 	}
 	token := proto.DirectTokenBase | (ans.DirectID & 0xFFFF)
 
-	log.Infof("直连信令完成: direct_id=%d service=%q(%d) 对端=%s:%d 候选=%d 个 预算=%s",
-		ans.DirectID, ans.Service, ans.ServiceID, ans.PeerAddr, ans.PeerPort, len(addrs), budget)
+	log.Infof("直连信令完成: direct_id=%d service=%q(%d) 对端=%s:%d 候选=%d 个（其中局域网 %d 个） 预算=%s",
+		ans.DirectID, ans.Service, ans.ServiceID, ans.PeerAddr, ans.PeerPort, len(addrs), len(addrs)-beforeLocal, budget)
 
 	res := p2p.Punch(sctx, mux, addrs, token, budget)
 	peer := res.Peer

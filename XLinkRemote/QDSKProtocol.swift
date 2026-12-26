@@ -451,11 +451,16 @@ struct QDSKCapabilities: OptionSet, Equatable {
     /// kCapBitrateCtl") — which looks exactly like a request that changed
     /// nothing, so the UI checks it before offering the switch.
     static let bitrateControl = QDSKCapabilities(rawValue: 0x0200)
+    /// The host composites the system pointer into the video frames itself
+    /// (qdesk DXGI display mode 3). When granted, the local overlay arrow must
+    /// stay hidden or the user sees two cursors.
+    static let cursorInFrame = QDSKCapabilities(rawValue: 0x0400)
 
     /// Everything a host can grant.
     static let all: QDSKCapabilities = [
         .relativePointer, .extendedButtons, .unicodeText, .cursorSync,
-        .cursorImage, .audio, .control, .file, .terminal, .bitrateControl
+        .cursorImage, .audio, .control, .file, .terminal, .bitrateControl,
+        .cursorInFrame
     ]
 }
 

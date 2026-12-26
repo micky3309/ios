@@ -134,6 +134,12 @@ enum MouseMode: String, CaseIterable, Identifiable {
 /// ones the Android client sends (`QualityMode.java`), so choosing the same row
 /// on either client asks the host for the same number.
 enum QualityMode: String, CaseIterable, Identifiable {
+    /// Bitrate ceiling for the QTGW relay path. The campus→VPS link measured
+    /// ~50 Mbps up / ~85 Mbps down on 2026-12-26; asking for 200 Mbps saturated
+    /// it and the picture collapsed to ~30 fps. 20 Mbps carried a 1080p60
+    /// session cleanly, so the relay caps every preset here.
+    static let relayCapMbps = 20
+
     /// `VCONF_MAX_MBPS`: spend the bandwidth, keep the detail.
     case quality
     /// The host's lowest preset (`kRates[2]`): fewer bits so frames keep up.
@@ -161,7 +167,7 @@ enum QualityMode: String, CaseIterable, Identifiable {
     var detail: String {
         switch self {
         case .quality:
-            return "把平均码率顶到协议上限（200 Mbps），画面细节更多，占用带宽也更高。"
+            return "直连时把平均码率顶到协议上限（200 Mbps）。经 QTGW 中继时自动限制为 20 Mbps，避免中继带宽被占满导致掉帧。"
         case .frame:
             return "把平均码率压到 8 Mbps，画面变化大时更跟得上，细节会明显变少。"
         }
