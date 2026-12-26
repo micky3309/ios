@@ -25,6 +25,56 @@ on:
   workflow_dispatch:        # lets you press "Run workflow" in the Actions tab
 
 jobs:
+  # Go 直连内核（qtun-go/，从 qtun 仓库同步的最小源码子集）→ XCFramework。
+  #
+  # 单独一个 job：失败不会阻塞现有 IPA job（IPA job 不 needs 它）。
+  # 产物 XtunDirect.xcframework 作为 artifact 上传；P3 先确保能稳定产出，
+  # P4 再把它链进 App。
+  build-go-xcframework:
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: qtun-go/go.sum
+
+      - name: Install gomobile
+        run: |
+          # 版本与本地 Windows 上验证过的一致（2026-12-02 的 x/mobile）。
+          go install golang.org/x/mobile/cmd/gomobile@v0.0.0-20261202152028-1141fba19917
+          go install golang.org/x/mobile/cmd/gobind@v0.0.0-20261202152028-1141fba19917
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          gomobile version
+
+      - name: Build XtunDirect.xcframework
+        working-directory: qtun-go
+        run: |
+          mkdir -p ../build-xcframework
+          # -target=ios 同时产 device(arm64) 与模拟器 slice，合成 XCFramework。
+          gomobile bind -target=ios -o ../build-xcframework/XtunDirect.xcframework ./mobile/xtundirect
+          find ../build-xcframework -maxdepth 4 -type f | head -40
+
+      - name: Dump generated headers
+        run: |
+          # 把生成的导出符号打进日志，方便核对 Swift 调用名（XtundirectStart
+          # 之类的前缀由 gomobile 决定）。
+          for h in $(find build-xcframework -name '*.h' | head -4); do
+            echo "=== $h"
+            head -160 "$h"
+          done
+
+      - name: Upload XCFramework
+        uses: actions/upload-artifact@v4
+        with:
+          name: XtunDirect-xcframework
+          path: build-xcframework/XtunDirect.xcframework
+          retention-days: 30
+          if-no-files-found: error
+
   build:
     # macos-15-intel, NOT macos-latest.
     #
