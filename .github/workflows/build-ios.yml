@@ -357,3 +357,5 @@ jobs:
             build/Logs/Build/*.xcactivitylog
           retention-days: 7
           if-no-files-found: ignore
+
+# ci-touch 2026-12-27: re-register workflow after push events stopped triggering runs
