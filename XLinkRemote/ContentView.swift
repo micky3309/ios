@@ -56,6 +56,8 @@ struct ContentView: View {
     @State private var isKeyboardVisible = false
     /// 是否连接了外接键盘（GameController 检测），供菜单提示。
     @State private var hardwareKeyboardAttached = false
+    /// 被控端正在显示 UAC/锁屏等安全桌面（QDSK FT_STATS paused=1），画面暂停。
+    @State private var hostPaused = false
     /// 本次 QDSK 会话是否使用硬件直通显示（连接时由设置决定，会话内不切换，
     /// 避免通道与显示层不同步）。下次连接生效。
     @State private var sessionHardwareVideo = true
@@ -242,7 +244,8 @@ struct ContentView: View {
             hardwareVideoDisplay: activeProtocol == .qdsk && sessionHardwareVideo,
             onHardwareKeyboardChanged: { attached in
                 hardwareKeyboardAttached = attached
-            })
+            },
+            hostPaused: hostPaused)
             .ignoresSafeArea()
             .overlay(alignment: .topLeading) {
                 // Deliberately stateless-looking: a small dot, no text, no hit
@@ -678,6 +681,7 @@ struct ContentView: View {
                 self.qdskStats = QDSKStats()
                 self.destination = nil
                 self.hostDrawsCursor = false
+                self.hostPaused = false
             case .connected:
                 if self.connectedAt == nil { self.connectedAt = Date() }
             default:
@@ -714,6 +718,11 @@ struct ContentView: View {
             self.hostDrawsCursor = granted.contains(.cursorInFrame)
         }
 
+        channel.onHostPaused = { [self] paused in
+            // 主机进入 UAC/锁屏安全桌面（采集停住）时给用户一条提示。
+            self.hostPaused = paused
+        }
+
         qdskConnection = channel
         return channel
     }
@@ -727,6 +736,7 @@ struct ContentView: View {
         frameRelay.clear()
         framebufferSize = .zero
         connectedAt = nil
+        hostPaused = false
         stats = RFBStats()
         qdskStats = QDSKStats()
     }
@@ -881,6 +891,8 @@ private struct FramebufferRepresentable: UIViewRepresentable {
     var hardwareVideoDisplay: Bool = true
     /// 外接键盘连接状态回调。
     var onHardwareKeyboardChanged: ((Bool) -> Void)? = nil
+    /// 被控端 UAC/锁屏安全桌面暂停（FT_STATS paused=1）。
+    var hostPaused: Bool = false
 
     func makeUIView(context: Context) -> FramebufferView {
         let view = FramebufferView(frame: .zero)
@@ -951,8 +963,17 @@ private struct FramebufferRepresentable: UIViewRepresentable {
             view.onRelativeMove = { [self] dx, dy in
                 qdsk.sendRelativeMove(dx: dx, dy: dy)
             }
+            // 软键盘文本注入：主机具备 unicodeText 能力时，输入法上屏的非 ASCII
+            // 文本（中文等）走 FT_TEXT，主机按 Unicode 字符注入；否则返回 false
+            // 让 FramebufferView 退回逐字符 keysym 路径。
+            view.onText = { [self] text in
+                guard qdsk.capabilityState.grants(.unicodeText) else { return false }
+                qdsk.sendText(text)
+                return true
+            }
         } else {
             view.onRelativeMove = nil
+            view.onText = nil
         }
     }
 
@@ -979,6 +1000,7 @@ private struct FramebufferRepresentable: UIViewRepresentable {
         uiView.pointerSensitivity = pointerSensitivity
         uiView.hardwareVideoDisplay = hardwareVideoDisplay
         uiView.onHardwareKeyboardChanged = onHardwareKeyboardChanged
+        uiView.hostPaused = hostPaused
         uiView.virtualProfile = virtualProfile
         uiView.lookOnDrag = lookOnDrag
         uiView.lookSensitivity = lookSensitivity

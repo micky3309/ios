@@ -99,6 +99,11 @@ struct QDSKStats: Equatable {
     /// back into the live connection for two integers would need its lock.
     var framebufferWidth: Int = 0
     var framebufferHeight: Int = 0
+    /// True while the host reports `paused=1` in FT_STATS: the PC is showing a
+    /// protected desktop (UAC / Winlogon) the host cannot capture, so the last
+    /// picture is being replayed. The UI explains the freeze instead of leaving
+    /// the user wondering whether the link died.
+    var hostPaused: Bool = false
 
     /// The same numbers in the vocabulary `SettingsPanel` already renders.
     ///
@@ -266,6 +271,9 @@ final class QDSKConnection: QDSKChannel {
     var useEncodedVideo = false
     /// Delivered on the main queue.
     var onStats: ((QDSKStats) -> Void)?
+    /// Delivered on the main queue when the host's `paused=` flag flips (UAC /
+    /// secure-desktop capture pause). Only changes are reported.
+    var onHostPaused: ((Bool) -> Void)?
     /// Delivered on the main queue.
     var onLog: ((String) -> Void)?
     /// The capability bits the host granted (`FT_CAPS`), delivered on the main
@@ -760,7 +768,15 @@ final class QDSKConnection: QDSKChannel {
         case .stats:
             // ASCII diagnostics, monitoring only.
             if let text = String(data: body, encoding: .utf8) {
-                log("主机统计：\(text.trimmingCharacters(in: .whitespacesAndNewlines))")
+                let line = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                log("主机统计：\(line)")
+                let paused = QDSKConnection.hostPausedFlag(inStatsLine: line)
+                if paused != stats.hostPaused {
+                    stats.hostPaused = paused
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onHostPaused?(paused)
+                    }
+                }
             }
 
         case .cursor, .cursorImage:
@@ -1482,6 +1498,19 @@ final class QDSKConnection: QDSKChannel {
     }
 
     // MARK: Statistics
+
+    /// Reads the `paused=0|1` field out of an FT_STATS line
+    /// (`fps=..|enc=..|...|paused=1`). Absent or malformed means "not paused",
+    /// so an older host keeps working unchanged.
+    static func hostPausedFlag(inStatsLine line: String) -> Bool {
+        for field in line.split(separator: "|") {
+            let parts = field.split(separator: "=", maxSplits: 1)
+            if parts.count == 2, parts[0] == "paused" {
+                return parts[1] == "1"
+            }
+        }
+        return false
+    }
 
     private func publishStatsIfDue() {
         let elapsed = Date().timeIntervalSince(statsWindowStart)

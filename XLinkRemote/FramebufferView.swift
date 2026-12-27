@@ -67,6 +67,19 @@ final class FramebufferView: UIView {
     /// 拖动的增量直接发相对位移，而不是先绝对定位再移动；为 nil（VNC 或未连接）
     /// 时回退到原有的绝对移动逻辑。
     var onRelativeMove: ((Double, Double) -> Void)?
+    /// 文本注入回调（QDSK FT_TEXT）：软键盘输入法上屏的非 ASCII 文本走这里。
+    /// 返回 true 表示已发送；false 时退回旧的逐字符 keysym 路径。
+    var onText: ((String) -> Bool)?
+
+    /// 被控端正在显示 UAC/锁屏等安全桌面，采集已暂停（FT_STATS 的 paused=1）。
+    /// 这时画面会停在最后一帧，用一条提示说明原因，dismiss 后自动消失。
+    var hostPaused: Bool = false {
+        didSet {
+            guard hostPaused != oldValue else { return }
+            pausedBanner.isHidden = !hostPaused
+            layoutPausedBanner()
+        }
+    }
 
     // MARK: 外接键鼠 / 硬件直通显示（由 SwiftUI 包装层写入）
 
@@ -127,6 +140,8 @@ final class FramebufferView: UIView {
 
     private let imageLayer = CALayer()
     private let placeholderLayer = CATextLayer()
+    /// UAC / 安全桌面暂停提示（见 hostPaused）。
+    private let pausedBanner = UILabel()
     /// 硬件直通显示层：编码帧直接 enqueue 给它，解码与合成都在它自己的队列上。
     private let videoLayer = QDSKVideoLayerView()
     private let videoStateLock = NSLock()
@@ -457,6 +472,10 @@ final class FramebufferView: UIView {
             self?.send(keysym: InputMapper.Keysym.backSpace)
         }
         keyboardProxy.host = self
+        // 输入法上屏文本的拉取点：任何本地文本变化都会触发这里，组词阶段
+        // （markedTextRange != nil）忽略，真正上屏后取走并路由到远端。
+        keyboardProxy.addTarget(self, action: #selector(keyboardTextChanged),
+                                for: .editingChanged)
         addSubview(keyboardProxy)
         observeKeyboardFrame()
         setupPointerBridge()
@@ -468,6 +487,18 @@ final class FramebufferView: UIView {
         applyVirtualProfile()
         _ = keyboardFloat
         updateControlVisibility()
+        // UAC / 安全桌面暂停提示：盖在画面和控件之上，不拦截手势。
+        pausedBanner.text = "电脑正在显示 UAC／锁屏安全界面，远程画面已暂停。\n请在电脑上完成确认后会自动恢复。"
+        pausedBanner.numberOfLines = 0
+        pausedBanner.textAlignment = .center
+        pausedBanner.font = .systemFont(ofSize: 15, weight: .medium)
+        pausedBanner.textColor = .white
+        pausedBanner.backgroundColor = UIColor.black.withAlphaComponent(0.72)
+        pausedBanner.layer.cornerRadius = 12
+        pausedBanner.layer.masksToBounds = true
+        pausedBanner.isHidden = true
+        pausedBanner.isUserInteractionEnabled = false
+        addSubview(pausedBanner)
         // Backgrounding can cancel a touch without an ended phase; a button left
         // down on the host is unusable until it is released.
         backgroundObserver = NotificationCenter.default.addObserver(
@@ -529,7 +560,21 @@ final class FramebufferView: UIView {
         updateImageRect()
         positionPadsIfNeeded()
         positionFloatingControlsIfNeeded()
+        layoutPausedBanner()
         onLocalSize?(bounds.size)
+    }
+
+    /// 暂停提示条：在画面可用区域（不含键盘遮住的部分）居中显示。
+    private func layoutPausedBanner() {
+        guard !pausedBanner.isHidden, bounds.width > 0 else { return }
+        let maxWidth = max(120, bounds.width - 64)
+        let fitted = pausedBanner.sizeThatFits(
+            CGSize(width: maxWidth, height: .greatestFiniteMagnitude))
+        let width = min(maxWidth, ceil(fitted.width) + 28)
+        let height = ceil(fitted.height) + 20
+        pausedBanner.bounds = CGRect(x: 0, y: 0, width: width, height: height)
+        let areaHeight = max(0, bounds.height - keyboardInset)
+        pausedBanner.center = CGPoint(x: bounds.midX, y: areaHeight / 2)
     }
 
     /// Work out where the remote image belongs inside our bounds: fit the
@@ -1653,6 +1698,35 @@ final class FramebufferView: UIView {
         }
     }
 
+    /// 上屏文本路由：纯可打印 ASCII 仍按物理键（keysym）逐字符发送，保持英文
+    /// 输入、快捷键与 PC 端输入法的原有行为；其余文本（中文、全角标点、emoji
+    /// 等）优先走主机的文本注入通道（QDSK FT_TEXT），不支持时退回 keysym。
+    private func handleCommittedText(_ text: String) {
+        guard !text.isEmpty else { return }
+        let printableASCII = text.unicodeScalars.allSatisfy { scalar in
+            scalar.isASCII && scalar.value >= 0x20 && scalar.value != 0x7F
+        }
+        if !printableASCII, onText?(text) == true {
+            return
+        }
+        send(text: text)
+    }
+
+    /// `.editingChanged` 入口：本地文本变了就尝试取「已上屏」文本（组词中的
+    /// marked text 不算）。
+    @objc private func keyboardTextChanged(_ field: UITextField) {
+        pullCommittedText(from: field)
+    }
+
+    /// 若输入框没有正在组词且有文本，取走它、清空输入框并发给远端。
+    private func pullCommittedText(from field: UITextField) {
+        guard field.markedTextRange == nil else { return }
+        let committed = field.text ?? ""
+        guard !committed.isEmpty else { return }
+        field.text = ""
+        handleCommittedText(committed)
+    }
+
     override var canBecomeFirstResponder: Bool { return true }
 
     override func didMoveToWindow() {
@@ -1737,23 +1811,30 @@ final class FramebufferView: UIView {
 // MARK: - Software keyboard relay
 
 /// The hidden field relays edits as keystrokes rather than text characters:
-/// every callback translates to keysyms and then refuses the edit, so the field
-/// never accumulates content. That matters because a populated field brings
+/// every committed change is pulled out and the field is cleared right away, so
+/// it never accumulates content. That matters because a populated field brings
 /// auto-correction and predictive text with it, and both would silently rewrite
-/// what reaches the host.
+/// what reaches the host. Marked text (输入法组词中的拼音) stays local until the
+/// user picks a candidate; then it is routed by `handleCommittedText`.
 extension FramebufferView: UITextFieldDelegate {
 
     func textField(_ textField: UITextField,
                    shouldChangeCharactersIn range: NSRange,
                    replacementString string: String) -> Bool {
-        // Deletions never arrive here: they are handled by `KeyRelayTextField`
-        // overriding `deleteBackward()`. An empty replacement with the caret in
-        // the middle of the field is a selection delete, which has no keysym --
-        // dropping it is correct, and is why this only forwards real text.
-        if !string.isEmpty {
-            send(text: string)
+        // 输入法组词阶段（marked text）让 UIKit 自己管理本地文本（拼音显示、
+        // 候选、组词内退格），一个字都不发远端；真正上屏后由 .editingChanged /
+        // 这里的异步兜底拉取并路由。返回 true 让 UIKit 把文本写进输入框。
+        if textField.markedTextRange != nil {
+            return true
         }
-        return false
+        // 兜底：某些替换路径（自动更正、候选上屏）在本次 change 之前已触发过
+        // editingChanged，这里在变更落定后再拉一次。pullCommittedText 同步清空
+        // 输入框，不会重复发送。
+        DispatchQueue.main.async { [weak self, weak textField] in
+            guard let self = self, let field = textField else { return }
+            self.pullCommittedText(from: field)
+        }
+        return true
     }
 
     func textFieldShouldReturn(_ textField: UITextField) -> Bool {
@@ -1763,6 +1844,11 @@ extension FramebufferView: UITextFieldDelegate {
 
     func textFieldDidBeginEditing(_ textField: UITextField) {
         onKeyboardVisibilityChanged?(true)
+    }
+
+    /// 候选上屏 / 组词状态变化的兜底入口：组词中忽略，真正上屏即取走发送。
+    func textFieldDidChangeSelection(_ textField: UITextField) {
+        pullCommittedText(from: textField)
     }
 
     func textFieldDidEndEditing(_ textField: UITextField) {
@@ -1793,6 +1879,15 @@ final class KeyRelayTextField: UITextField {
     weak var host: FramebufferView?
 
     override func deleteBackward() {
+        // 输入法组词中（有 marked text）：只删本地拼音，绝不发远端退格。
+        if markedTextRange != nil {
+            super.deleteBackward()
+            return
+        }
+        if !(text ?? "").isEmpty {
+            text = ""
+            return
+        }
         onDeleteBackward?()
     }
 
