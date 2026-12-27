@@ -60,7 +60,7 @@ jobs:
         # macos-26-intel (x64) is a separate label from macos-26 (arm64) since
         # macOS 26 became GA (2026-02): a third queue in the 2026-12 macOS
         # capacity crunch.
-        runner: [macos-15-intel, macos-26, macos-26-intel]
+        runner: [macos-15-intel, macos-15, macos-26, macos-26-intel]
     runs-on: ${{ matrix.runner }}
 
     # Writing the failure log to the ci-logs branch needs more than the default
