@@ -54,10 +54,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Both standard hosted pools are tried in parallel: whichever one gets
-        # a machine first wins; the other is cancelled by the build's own
-        # cancel-on-success below if needed (both jobs produce the same IPA).
-        runner: [macos-15-intel, macos-26]
+        # Every standard hosted macOS pool is tried in parallel: whichever one
+        # gets a machine first wins; the others are cancelled by the build's
+        # own cancel-on-success below if needed (all jobs produce the same IPA).
+        # macos-26-intel (x64) is a separate label from macos-26 (arm64) since
+        # macOS 26 became GA (2026-02): a third queue in the 2026-12 macOS
+        # capacity crunch.
+        runner: [macos-15-intel, macos-26, macos-26-intel]
     runs-on: ${{ matrix.runner }}
 
     # Writing the failure log to the ci-logs branch needs more than the default
