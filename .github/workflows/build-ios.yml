@@ -31,7 +31,7 @@ jobs:
   # 产物 XtunDirect.xcframework 作为 artifact 上传；P3 先确保能稳定产出，
   # P4 再把它链进 App。
   build-go-xcframework:
-    runs-on: macos-15-intel
+    runs-on: macos-15
     permissions:
       contents: write
     steps:
@@ -117,7 +117,7 @@ jobs:
     # cancelled with runner_id=0 and steps=0 after 15 minutes -- so the build is
     # moved to the arm64 standard pool. The host architecture does not change the
     # artifact: the build is ARCHS=arm64 ONLY_ACTIVE_ARCH=NO and unsigned.
-    runs-on: macos-15-intel
+    runs-on: macos-15
 
     # Writing the failure log to the ci-logs branch needs more than the default
     # read-only token.
