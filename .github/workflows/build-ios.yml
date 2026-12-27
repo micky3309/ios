@@ -18,6 +18,9 @@
 #   project costs roughly 10 minutes of quota (~5 min of wall time).
 
 name: Build iOS IPA
+concurrency:
+  group: build-ios-${{ github.run_id }}
+  cancel-in-progress: false
 
 on:
   push:
@@ -30,79 +33,6 @@ jobs:
   # 单独一个 job：失败不会阻塞现有 IPA job（IPA job 不 needs 它）。
   # 产物 XtunDirect.xcframework 作为 artifact 上传；P3 先确保能稳定产出，
   # P4 再把它链进 App。
-  build-go-xcframework:
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [macos-15-intel, macos-15, macos-14, macos-26]
-    runs-on: ${{ matrix.runner }}
-    permissions:
-      contents: write
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.26.x'
-          cache-dependency-path: qtun-go/go.sum
-
-      - name: Install gomobile
-        run: |
-          # 版本与本地 Windows 上验证过的一致（2026-12-02 的 x/mobile）。
-          go install golang.org/x/mobile/cmd/gomobile@v0.0.0-20261202152028-1141fba19917
-          go install golang.org/x/mobile/cmd/gobind@v0.0.0-20261202152028-1141fba19917
-          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
-          gomobile version
-
-      - name: Build XtunDirect.xcframework
-        run: |
-          set -o pipefail
-          mkdir -p ci-logs build-xcframework
-          # -target=ios 在 gomobile 里会自动加上 iossimulator（device arm64 +
-          # 模拟器），输出 XCFramework。前缀固定成 XtunDirect，Swift 侧调用名
-          # 就是 XtunDirectStart / XtunDirectStop / XtunDirectStatus。
-          ( cd qtun-go && gomobile bind -v -target=ios -prefix XtunDirect \
-              -o ../build-xcframework/XtunDirect.xcframework ./mobile/xtundirect ) 2>&1 \
-            | tee ci-logs/go-xcframework.log
-          status=${PIPESTATUS[0]}
-          find build-xcframework -maxdepth 4 -type f | head -40 || true
-          exit "$status"
-
-      - name: Dump generated headers
-        run: |
-          # 把生成的导出符号打进日志，方便核对 Swift 调用名（XtundirectStart
-          # 之类的前缀由 gomobile 决定）。
-          for h in $(find build-xcframework -name '*.h' | head -4); do
-            echo "=== $h"
-            head -160 "$h"
-          done
-
-      - name: Upload XCFramework
-        uses: actions/upload-artifact@v4
-        with:
-          name: XtunDirect-xcframework
-          path: build-xcframework/XtunDirect.xcframework
-          retention-days: 30
-          if-no-files-found: error
-
-      - name: Publish the failing Go log to the go-logs branch
-        if: failure()
-        run: |
-          set -euo pipefail
-          LOG=ci-logs/go-xcframework.log
-          [ -f "$LOG" ] || { echo "no go log to publish"; exit 0; }
-          tail -600 "$LOG" > /tmp/go-xcframework-tail.log
-          git config user.name  "ci-bot"
-          git config user.email "ci-bot@users.noreply.github.com"
-          git checkout --orphan go-logs-tmp 2>/dev/null || git checkout go-logs-tmp
-          git rm -rf . --quiet 2>/dev/null || true
-          cp /tmp/go-xcframework-tail.log go-xcframework.log
-          git add -f go-xcframework.log
-          git commit -m "ci: go xcframework log for $GITHUB_SHA"
-          git push --force origin HEAD:go-logs
-
   build:
     # macos-15-intel, NOT macos-latest.
     #
@@ -121,11 +51,7 @@ jobs:
     # cancelled with runner_id=0 and steps=0 after 15 minutes -- so the build is
     # moved to the arm64 standard pool. The host architecture does not change the
     # artifact: the build is ARCHS=arm64 ONLY_ACTIVE_ARCH=NO and unsigned.
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [macos-15-intel, macos-15, macos-14, macos-26]
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-15-intel
 
     # Writing the failure log to the ci-logs branch needs more than the default
     # read-only token.
