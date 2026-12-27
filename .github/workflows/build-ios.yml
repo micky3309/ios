@@ -34,7 +34,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-15-intel, macos-15]
+        runner: [macos-15-intel, macos-15, macos-14, macos-26]
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: write
@@ -124,7 +124,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-15-intel, macos-15]
+        runner: [macos-15-intel, macos-15, macos-14, macos-26]
     runs-on: ${{ matrix.runner }}
 
     # Writing the failure log to the ci-logs branch needs more than the default
