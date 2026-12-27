@@ -51,7 +51,14 @@ jobs:
     # cancelled with runner_id=0 and steps=0 after 15 minutes -- so the build is
     # moved to the arm64 standard pool. The host architecture does not change the
     # artifact: the build is ARCHS=arm64 ONLY_ACTIVE_ARCH=NO and unsigned.
-    runs-on: macos-15-intel
+    strategy:
+      fail-fast: false
+      matrix:
+        # Both standard hosted pools are tried in parallel: whichever one gets
+        # a machine first wins; the other is cancelled by the build's own
+        # cancel-on-success below if needed (both jobs produce the same IPA).
+        runner: [macos-15-intel, macos-26]
+    runs-on: ${{ matrix.runner }}
 
     # Writing the failure log to the ci-logs branch needs more than the default
     # read-only token.
