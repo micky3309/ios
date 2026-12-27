@@ -104,17 +104,22 @@ struct QDSKStats: Equatable {
     /// picture is being replayed. The UI explains the freeze instead of leaving
     /// the user wondering whether the link died.
     var hostPaused: Bool = false
+    /// Round-trip time of an FT_CTRL `kCtrlPing` request, in milliseconds.
+    ///
+    /// Measured by QDSKConnection once a second: the request echoes a request
+    /// id, so the reply can be paired with the moment it was sent. 0 means no
+    /// completed round trip yet (the panel prints a dash for zero). This is
+    /// the same field RFB uses for its "请求画面 -> 收到画面" round trip, so
+    /// the stats panel shows the network latency for QDSK sessions too.
+    var latencyMs: Double = 0
 
     /// The same numbers in the vocabulary `SettingsPanel` already renders.
-    ///
-    /// The two latency fields stay zero on purpose — the QDSK wire has no
-    /// request/update round trip to time, and `SettingsPanel` hides a zero
-    /// rather than printing `0.0 ms`, which would read as "instant".
     var asRFBStats: RFBStats {
         var converted = RFBStats()
         converted.framesPerSecond = framesPerSecond
         converted.kilobitsPerSecond = megabitsPerSecond * 1000.0
         converted.encodingLabel = "H.264"
+        converted.latencyMs = latencyMs
         // Both counters are UInt64 upstream and Int here; clamping instead of
         // trapping keeps a pathological session from crashing the stats panel.
         converted.framesReceived = Int(min(framesReceived, UInt64(Int.max)))
@@ -251,6 +256,9 @@ final class QDSKConnection: QDSKChannel {
     private var statsWindowStart = Date()
     private var statsWindowFrames = 0
     private var statsWindowBytes = 0
+    /// Outstanding `kCtrlPing` requests: request id -> send time. Written and
+    /// read on `stateQueue` only (the same queue `pump()` and `write()` use).
+    private var pendingPings: [UInt32: Date] = [:]
 
     // MARK: Callbacks
 
@@ -819,6 +827,9 @@ final class QDSKConnection: QDSKChannel {
 
         case .control:
             if let message = QDSK.parseControl(body) {
+                if message.op == .ping {
+                    handlePingReply(message)
+                }
                 handlerLock.lock()
                 let handler = controlHandler
                 handlerLock.unlock()
@@ -1520,10 +1531,34 @@ final class QDSKConnection: QDSKChannel {
         statsWindowFrames = 0
         statsWindowBytes = 0
         statsWindowStart = Date()
+        sendPingIfDue()
         let snapshot = stats
         DispatchQueue.main.async { [weak self] in
             self?.onStats?(snapshot)
         }
+    }
+
+    /// Sends one FT_CTRL ping per stats tick (about once a second) so the
+    /// stats panel can show a real round-trip time for QDSK sessions. The
+    /// host (power_rpc.cpp, kCtrlPing) answers with the same request id.
+    private func sendPingIfDue() {
+        guard isAuthenticated, capabilityState.grants(.control) else { return }
+        let now = Date()
+        // Replies that never arrive must not pile up: keep the table small.
+        if pendingPings.count > 8 {
+            pendingPings = pendingPings.filter { now.timeIntervalSince($0.value) < 5.0 }
+        }
+        let requestID = makeRequestID()
+        if write(QDSK.controlFrame(op: .ping, requestID: requestID)) {
+            pendingPings[requestID] = now
+        }
+    }
+
+    private func handlePingReply(_ message: QDSKControlMessage) {
+        guard message.op == .ping, message.isReply,
+              let sent = pendingPings.removeValue(forKey: message.requestID) else { return }
+        let rtt = Date().timeIntervalSince(sent) * 1000.0
+        if rtt >= 0 { stats.latencyMs = rtt }
     }
 }
 
@@ -1773,6 +1808,14 @@ final class QDSKVideoDecoder {
         }
         guard status == noErr, let created = created else { return false }
         session = created
+        // Real-time hint: VideoToolbox may drop a late frame instead of
+        // buffering it for output reordering. This decoder only feeds the
+        // settings-panel preview (the display path uses AVSampleBufferDisplayLayer
+        // and never reaches this class), so the hint is purely
+        // about not letting preview work queue up.
+        VTSessionSetProperty(created,
+                             key: kVTDecompressionPropertyKey_RealTime,
+                             value: kCFBooleanTrue)
         return true
     }
 
