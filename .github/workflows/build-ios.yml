@@ -1,4 +1,4 @@
-# GitHub Actions: build an unsigned .ipa on a free macOS runner.
+﻿# GitHub Actions: build an unsigned .ipa on a free macOS runner.
 #
 # WHY THIS FILE LIVES AT .github/workflows/build-ios.yml
 #   GitHub only reads workflow files from that exact path. A file named
@@ -28,12 +28,8 @@ on:
   workflow_dispatch:        # lets you press "Run workflow" in the Actions tab
 
 jobs:
-  # Go 直连内核（qtun-go/，从 qtun 仓库同步的最小源码子集）→ XCFramework。
-  #
-  # 单独一个 job：失败不会阻塞现有 IPA job（IPA job 不 needs 它）。
-  # 产物 XtunDirect.xcframework 作为 artifact 上传；P3 先确保能稳定产出，
-  # P4 再把它链进 App。
-  build:
+  # Go 鐩磋繛鍐呮牳锛坬tun-go/锛屼粠 qtun 浠撳簱鍚屾鐨勬渶灏忔簮鐮佸瓙闆嗭級鈫?XCFramework銆?  #
+  # 鍗曠嫭涓€涓?job锛氬け璐ヤ笉浼氶樆濉炵幇鏈?IPA job锛圛PA job 涓?needs 瀹冿級銆?  # 浜х墿 XtunDirect.xcframework 浣滀负 artifact 涓婁紶锛汸3 鍏堢‘淇濊兘绋冲畾浜у嚭锛?  # P4 鍐嶆妸瀹冮摼杩?App銆?  build:
     # macos-15-intel, NOT macos-latest.
     #
     # `macos-latest` resolves to an arm64 runner, and GitHub's arm64 macOS pool
@@ -60,11 +56,10 @@ jobs:
         # macos-26-intel (x64) is a separate label from macos-26 (arm64) since
         # macOS 26 became GA (2026-02): a third queue in the 2026-12 macOS
         # capacity crunch.
-        # 2026-12-28 21:05: 只留 4 个真实存在的标准托管池。macos-14 的 job 直接
-        # 被 GitHub 标成 unsupported（"configuration macos-14-arm64-us-default is
-        # not supported", steps=0）；macos-13 已下线，job 永远 queued，把整个 run
-        # 卡在 queued 上（自动重试脚本因此干等 1 小时）。删掉这两个池。
-        runner: [macos-15-intel, macos-15, macos-26, macos-26-intel]
+        # 2026-12-28 21:05: 鍙暀 4 涓湡瀹炲瓨鍦ㄧ殑鏍囧噯鎵樼姹犮€俶acos-14 鐨?job 鐩存帴
+        # 琚?GitHub 鏍囨垚 unsupported锛?configuration macos-14-arm64-us-default is
+        # not supported", steps=0锛夛紱macos-13 宸蹭笅绾匡紝job 姘歌繙 queued锛屾妸鏁翠釜 run
+        # 鍗″湪 queued 涓婏紙鑷姩閲嶈瘯鑴氭湰鍥犳骞茬瓑 1 灏忔椂锛夈€傚垹鎺夎繖涓や釜姹犮€?        runner: [macos-15-intel, macos-15, macos-26, macos-26-intel, macos-15-large, macos-15-xlarge]
     runs-on: ${{ matrix.runner }}
 
     # Writing the failure log to the ci-logs branch needs more than the default
@@ -91,10 +86,7 @@ jobs:
           brew install xcodegen
           xcodegen --version
 
-      # P4：App 要内嵌 P2P 直连内核（Go 静态 XCFramework），所以 IPA job 在
-      # xcodegen 之前自己产一次 XtunDirect.xcframework。和独立的
-      # build-go-xcframework job 使用同一套 qtun-go/ 源码与 gomobile 版本。
-      - name: Set up Go (direct kernel)
+      # P4锛欰pp 瑕佸唴宓?P2P 鐩磋繛鍐呮牳锛圙o 闈欐€?XCFramework锛夛紝鎵€浠?IPA job 鍦?      # xcodegen 涔嬪墠鑷繁浜т竴娆?XtunDirect.xcframework銆傚拰鐙珛鐨?      # build-go-xcframework job 浣跨敤鍚屼竴濂?qtun-go/ 婧愮爜涓?gomobile 鐗堟湰銆?      - name: Set up Go (direct kernel)
         uses: actions/setup-go@v5
         with:
           go-version: '1.26.x'
@@ -229,7 +221,7 @@ jobs:
       - name: Verify the app bundle
         run: |
           APP="build/Build/Products/Release-iphoneos/XLinkRemote.app"
-          test -d "$APP" || { echo "没有生成 .app，构建实际上失败了"; exit 1; }
+          test -d "$APP" || { echo "娌℃湁鐢熸垚 .app锛屾瀯寤哄疄闄呬笂澶辫触浜?; exit 1; }
           ls -la "$APP"
           # plutil parses the built Info.plist; a malformed one produces an app
           # that installs and then immediately fails to launch, which is far
@@ -276,10 +268,8 @@ jobs:
           sha256sum ipa.ipa >> BUILD.txt
           git add -f ipa.ipa BUILD.txt
           git commit -m "ipa: unsigned build of $GITHUB_SHA"
-          # 2026-12-26 run 51924179620: 构建/打包/校验全成功，但这一步的 push 偶发
-          # 网络失败，IPA 没发布（日志不可读，无 token 无法重跑单 job）。加重试，
-          # 避免一次瞬时抖动就要重新排 10 分钟的 macOS 队列。
-          ok=0
+          # 2026-12-26 run 51924179620: 鏋勫缓/鎵撳寘/鏍￠獙鍏ㄦ垚鍔燂紝浣嗚繖涓€姝ョ殑 push 鍋跺彂
+          # 缃戠粶澶辫触锛孖PA 娌″彂甯冿紙鏃ュ織涓嶅彲璇伙紝鏃?token 鏃犳硶閲嶈窇鍗?job锛夈€傚姞閲嶈瘯锛?          # 閬垮厤涓€娆＄灛鏃舵姈鍔ㄥ氨瑕侀噸鏂版帓 10 鍒嗛挓鐨?macOS 闃熷垪銆?          ok=0
           for attempt in 1 2 3; do
             if git push --force origin HEAD:ipa; then ok=1; break; fi
             echo "ipa push attempt $attempt failed, retrying..."
