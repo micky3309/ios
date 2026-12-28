@@ -127,6 +127,11 @@ struct ContentView: View {
                     onRequestConnect: connectDirect)
             }
         }
+        // 接管远程桌面时的系统界面：隐藏状态栏与底部 Home 指示条，并把屏幕边缘手势
+        // 改为「二次滑动才触发」（防滑动画面时误触回主屏/多任务）。必须挂在窗口根视图
+        // 这一层才会被系统采纳；离开远程画面（回到设备/登录页）自动恢复系统默认。
+        .persistentSystemOverlays(isShowingRemote && settings.remoteHideSystemChrome ? .hidden : .automatic)
+        .defersSystemGestures(on: isShowingRemote && settings.remoteHideSystemChrome ? .all : [])
         .onAppear {
             if connection == nil {
                 connection = makeConnection()

@@ -256,6 +256,9 @@ struct AppSettings: Equatable {
     /// 硬件直通显示：编码帧交给 AVSampleBufferDisplayLayer 直接解码显示
     /// （零拷贝、主线程不做解码）。关闭后回到原来的 CGImage 路径。
     var hardwareVideoDisplay: Bool = true
+    /// 接管远程桌面时隐藏系统界面（状态栏 + 底部 Home 指示条），并把屏幕边缘手势
+    /// 改为需要二次滑动才触发，避免滑动画面时误触回主屏/调出多任务。
+    var remoteHideSystemChrome: Bool = true
 
     /// 当前启用的方案；找不到时回退到第一套（理论上不会发生，防御损坏数据）。
     var activeVirtualProfile: VirtualControlProfile {
@@ -332,6 +335,7 @@ enum SettingsStore {
     private static let pointerSensitivityKey = "xlink.pointerSensitivity"
     private static let pointerAccelerationEnabledKey = "xlink.pointerAccelerationEnabled"
     private static let hardwareVideoDisplayKey = "xlink.hardwareVideoDisplay"
+    private static let remoteHideSystemChromeKey = "xlink.remoteHideSystemChrome"
     private static let lookSensitivityKey = "xlink.lookSensitivity"
     private static let trackpadSensitivityKey = "xlink.trackpadSensitivity"
     private static let pointerScaleKey = "xlink.pointerScale"
@@ -461,6 +465,9 @@ enum SettingsStore {
         if defaults.object(forKey: hardwareVideoDisplayKey) != nil {
             settings.hardwareVideoDisplay = defaults.bool(forKey: hardwareVideoDisplayKey)
         }
+        if defaults.object(forKey: remoteHideSystemChromeKey) != nil {
+            settings.remoteHideSystemChrome = defaults.bool(forKey: remoteHideSystemChromeKey)
+        }
         // 一次性迁移（c43097e 及更早保存的方案没有鼠标左右键）：首次加载时给所有
         // 方案（即使被改过名）补上左/右键按钮；之后不再自动补，用户在编辑器里
         // 删掉鼠标按钮就保持删掉。用独立标记而不是靠方案名判断——旧做法每轮启动
@@ -523,6 +530,7 @@ enum SettingsStore {
         defaults.set(settings.pointerSensitivity, forKey: pointerSensitivityKey)
         defaults.set(settings.pointerAccelerationEnabled, forKey: pointerAccelerationEnabledKey)
         defaults.set(settings.hardwareVideoDisplay, forKey: hardwareVideoDisplayKey)
+        defaults.set(settings.remoteHideSystemChrome, forKey: remoteHideSystemChromeKey)
         defaults.set(settings.lookSensitivity, forKey: lookSensitivityKey)
         defaults.set(settings.trackpadSensitivity, forKey: trackpadSensitivityKey)
         defaults.set(settings.pointerScale, forKey: pointerScaleKey)

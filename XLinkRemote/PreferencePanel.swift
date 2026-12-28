@@ -449,6 +449,10 @@ struct PreferencePanel: View {
                           subtitle: "编码帧直接交给显示层解码（零拷贝、主线程不做解码），降低解码延迟；切换后下次连接生效",
                           isOn: $settings.hardwareVideoDisplay)
                 rowDivider
+                toggleRow("接管时隐藏系统界面",
+                          subtitle: "全屏画面时隐藏状态栏与底部 Home 指示条，屏幕边缘手势改为需二次滑动才触发（防误触回主屏）；关掉后恢复系统默认",
+                          isOn: $settings.remoteHideSystemChrome)
+                rowDivider
                 noteRow("外接键盘/鼠标由 iPadOS 系统设置或直接插入配对（蓝牙、USB、妙控键盘/触控板），本 App 无需额外连接步骤。外接键盘连接后直接打字即走系统输入法（拼音候选、中文经远端文本通道上屏，无需先弹出软键盘）；箭头、Ctrl/Alt/⌘ 快捷键按物理键转发；画面上的键盘按钮或菜单里的「键盘」可随时弹出/收起软键盘。")
             }
         }
