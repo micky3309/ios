@@ -60,10 +60,11 @@ jobs:
         # macos-26-intel (x64) is a separate label from macos-26 (arm64) since
         # macOS 26 became GA (2026-02): a third queue in the 2026-12 macOS
         # capacity crunch.
-        # 2026-12-28 19:46: 2026-12 下半月连 macos-15/26 都排 30+ 分钟不给机器，
-        # 把还有可能分到机器的 macos-14 / macos-13 也一起排上（都能出同一个 arm64
-        # 无签名 IPA；哪个先拿到机器就哪个先出件）。
-        runner: [macos-15-intel, macos-15, macos-26, macos-26-intel, macos-14, macos-13]
+        # 2026-12-28 21:05: 只留 4 个真实存在的标准托管池。macos-14 的 job 直接
+        # 被 GitHub 标成 unsupported（"configuration macos-14-arm64-us-default is
+        # not supported", steps=0）；macos-13 已下线，job 永远 queued，把整个 run
+        # 卡在 queued 上（自动重试脚本因此干等 1 小时）。删掉这两个池。
+        runner: [macos-15-intel, macos-15, macos-26, macos-26-intel]
     runs-on: ${{ matrix.runner }}
 
     # Writing the failure log to the ci-logs branch needs more than the default
