@@ -117,6 +117,8 @@ struct PreferencePanel: View {
     @State private var confirmDisconnect = false
     /// 正在布局编辑的方案 id（全屏编辑器以 cover 呈现，覆盖住当前设置面板）。
     @State private var editingProfileID: UUID?
+    /// 虚拟按键方案云同步状态（单例，登录后在 ContentView 里驱动）。
+    @ObservedObject private var profileSync = ProfileSync.shared
 
     /// 尺寸口径与安卓一致（dp 在 iOS 上按 pt 用）：面板最大 520、四边留 12；
     /// 可用宽 < 400 时顶部横条，否则左栏。
@@ -473,6 +475,61 @@ struct PreferencePanel: View {
     private var virtualKeysPage: some View {
         VStack(spacing: XTheme.Space.s) {
             card {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("云同步")
+                            .font(.system(size: 15))
+                            .foregroundStyle(XTheme.textPrimary)
+                        Text(profileSync.statusText)
+                            .font(.system(size: 12))
+                            .foregroundStyle(XTheme.textSecondary)
+                            .lineLimit(2)
+                    }
+                    Spacer(minLength: 8)
+                    Button("立即同步") {
+                        Task { @MainActor in
+                            if let adopted = await ProfileSync.shared.syncNow(profiles: settings.virtualProfiles) {
+                                applySyncedProfiles(adopted)
+                            }
+                        }
+                    }
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(profileSync.canSync ? XTheme.accent : XTheme.textSecondary)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(Capsule().fill(XTheme.accent.opacity(profileSync.canSync ? 0.15 : 0.06)))
+                    .disabled(!profileSync.canSync)
+                }
+                .padding(.horizontal, Metrics.rowInset)
+                .padding(.vertical, 10)
+                .frame(minHeight: 44)
+                if profileSync.status == .conflict {
+                    rowDivider
+                    HStack(spacing: 8) {
+                        Button("采用云端方案") {
+                            if let adopted = profileSync.adoptCloudProfiles() {
+                                applySyncedProfiles(adopted)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(XTheme.accent)
+                        Spacer(minLength: 0)
+                        Button("用本地覆盖云端") {
+                            profileSync.overwriteCloud(profiles: settings.virtualProfiles)
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(XTheme.accent)
+                    }
+                    .padding(.horizontal, Metrics.rowInset)
+                    .padding(.vertical, 10)
+                }
+                rowDivider
+                noteRow("虚拟按键方案按账号保存在云端：编辑方案后自动上传，登录后自动拉取；多台设备同时修改时在此选择保留哪一份。")
+            }
+
+            card {
                 toggleRow("虚拟摇杆",
                           subtitle: "画面上的摇杆：按住拖动，按所在扇区发送对应方向键并高亮该扇区",
                           isOn: $settings.showVirtualJoystick)
@@ -535,6 +592,17 @@ struct PreferencePanel: View {
                 }
                 .buttonStyle(.plain)
             }
+        }
+    }
+
+    /// 采用云端方案：替换本地方案；若当前启用的方案不在云端列表里则切到第一个。
+    private func applySyncedProfiles(_ profiles: [VirtualControlProfile]) {
+        guard !profiles.isEmpty else { return }
+        if settings.virtualProfiles != profiles {
+            settings.virtualProfiles = profiles
+        }
+        if !profiles.contains(where: { $0.id.uuidString == settings.activeVirtualProfileID }) {
+            settings.activeVirtualProfileID = profiles.first?.id.uuidString ?? ""
         }
     }
 

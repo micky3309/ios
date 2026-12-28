@@ -139,7 +139,17 @@ struct ContentView: View {
                 activeProtocol = settings.remoteProtocol
             }
         }
-        .onChange(of: settings) { _, newValue in
+        .task(id: account.phase) {
+            if account.phase == .signedIn {
+                if let adopted = await ProfileSync.shared.syncOnSignIn(account: account,
+                                                                       local: settings.virtualProfiles) {
+                    applyCloudProfiles(adopted)
+                }
+            } else {
+                ProfileSync.shared.reset()
+            }
+        }
+        .onChange(of: settings) { oldValue, newValue in
             // Persist on every edit. Cheap (a plist write of four small values)
             // and means a crash never loses a hand-typed IP address.
             SettingsStore.save(newValue)
@@ -149,6 +159,23 @@ struct ContentView: View {
             // 经 QTGW 中继时按上限发送（xtunTunnel 非 nil 即中继隧道）。
             qdskConnection?.setQualityMode(newValue.qualityMode,
                                           relayCapped: xtunTunnel != nil)
+            // 虚拟按键方案云端同步：方案变了（本机编辑/新建/删除/重命名）就防抖上传。
+            if oldValue.virtualProfiles != newValue.virtualProfiles {
+                ProfileSync.shared.schedulePush(account: account, profiles: newValue.virtualProfiles)
+            }
+        }
+    }
+
+    // MARK: 虚拟按键方案云同步（server v6 /api/v1/profiles）
+
+    /// 采用云端方案：替换本地方案；若当前启用的方案不在云端列表里则切到第一个。
+    private func applyCloudProfiles(_ profiles: [VirtualControlProfile]) {
+        guard !profiles.isEmpty else { return }
+        if settings.virtualProfiles != profiles {
+            settings.virtualProfiles = profiles
+        }
+        if !profiles.contains(where: { $0.id.uuidString == settings.activeVirtualProfileID }) {
+            settings.activeVirtualProfileID = profiles.first?.id.uuidString ?? ""
         }
     }
 

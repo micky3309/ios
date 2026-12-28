@@ -564,6 +564,42 @@ struct AccountClient {
 
     // MARK: Transport
 
+    // MARK: Virtual control profiles cloud sync (server v6 /api/v1/profiles)
+
+    /// GET the account's virtual-control profile snapshot. An account that
+    /// never synced answers `{data:"",revision:0}` — not an error.
+    mutating func cloudProfiles() async throws -> CloudProfileSnapshot {
+        let (json, _) = try await send(path: "/api/v1/profiles",
+                                       method: "GET",
+                                       body: nil,
+                                       authorized: true,
+                                       allowRefresh: true)
+        return try Self.profileSnapshot(from: json)
+    }
+
+    /// PUT the profile snapshot with optimistic concurrency (`base_revision`).
+    /// A stale base is answered 409 by the panel and surfaces as
+    /// `AccountError.http(409,…)`; AccountModel turns that into
+    /// `ProfileSyncError.conflict` with the current server snapshot.
+    mutating func putCloudProfiles(data: String, baseRevision: Int) async throws -> CloudProfileSnapshot {
+        let (json, _) = try await send(path: "/api/v1/profiles",
+                                       method: "PUT",
+                                       body: ["data": data, "base_revision": baseRevision],
+                                       authorized: true,
+                                       allowRefresh: true)
+        return try Self.profileSnapshot(from: json)
+    }
+
+    private static func profileSnapshot(from json: Any) throws -> CloudProfileSnapshot {
+        guard let dict = dictionary(json) else {
+            throw AccountError.decoding("方案同步响应不是对象")
+        }
+        let revision = (dict["revision"] as? NSNumber)?.intValue ?? 0
+        return CloudProfileSnapshot(data: string(dict["data"]) ?? "",
+                                    revision: max(0, revision),
+                                    updatedAt: string(dict["updated_at"]) ?? "")
+    }
+
     private mutating func send(
         path: String,
         method: String,

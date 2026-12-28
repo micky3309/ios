@@ -277,6 +277,40 @@ final class AccountModel: ObservableObject {
 
     // MARK: Resolving a connection
 
+    // MARK: 虚拟按键方案云同步（server v6 /api/v1/profiles）
+
+    /// 读取账号级虚拟按键方案快照（与账号操作共用异步互斥锁，避免并发刷新 token）。
+    func fetchCloudProfiles() async throws -> CloudProfileSnapshot {
+        await acquireAccount()
+        defer { releaseAccount() }
+        guard isSignedIn, var client else { throw AccountError.needLogin }
+        let snap = try await client.cloudProfiles()
+        self.client = client
+        persistTokens()
+        return snap
+    }
+
+    /// 乐观并发写入方案快照；base 过期（409）时取回云端当前快照并抛
+    /// `ProfileSyncError.conflict`，由 ProfileSync 决定让用户采用哪一份。
+    func putCloudProfiles(data: String, baseRevision: Int) async throws -> CloudProfileSnapshot {
+        await acquireAccount()
+        defer { releaseAccount() }
+        guard isSignedIn, var client else { throw AccountError.needLogin }
+        do {
+            let snap = try await client.putCloudProfiles(data: data, baseRevision: baseRevision)
+            self.client = client
+            persistTokens()
+            return snap
+        } catch AccountError.http(let status, _) where status == 409 {
+            self.client = client
+            persistTokens()
+            let current = try await client.cloudProfiles()
+            self.client = client
+            persistTokens()
+            throw ProfileSyncError.conflict(current)
+        }
+    }
+
     /// Resolve an account device tap.  The panel's /connect response only
     /// carries a short-lived code and directory data; the NAT traversal data
     /// plane lives behind /tickets, exactly as in the Android one-click flow.
