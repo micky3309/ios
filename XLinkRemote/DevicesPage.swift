@@ -13,6 +13,7 @@ struct DevicesPage: View {
 
     @State private var busyDeviceID: String?
     @State private var banner: String?
+    @State private var showLanWake = false
 
     var body: some View {
         ScrollView {
@@ -36,6 +37,9 @@ struct DevicesPage: View {
             .padding(.bottom, XTheme.Space.xxl)
         }
         .scrollDismissesKeyboard(.interactively)
+        .sheet(isPresented: $showLanWake) {
+            LanWakeSheet()
+        }
         .onAppear {
             // Coming back to this page is the natural "is it still online?"
             // moment; a manual refresh exists too, but the list should not go
@@ -106,6 +110,17 @@ struct DevicesPage: View {
                 .buttonStyle(.plain)
                 .disabled(account.isLoadingDirectory)
                 .accessibilityLabel("刷新设备列表")
+                Button {
+                    showLanWake = true
+                } label: {
+                    Image(systemName: "dot.radiowaves.left.and.right")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(XTheme.accent)
+                        .frame(width: 32, height: 32)
+                        .background(Circle().fill(XTheme.accent.opacity(0.10)))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("局域网唤醒")
             }
 
             if let error = account.directoryError {

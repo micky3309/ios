@@ -166,6 +166,8 @@ final class QDSKFileSession: ObservableObject {
     private let channel: QDSKChannel
     private var listTimeoutTask: Task<Void, Never>?
     private var transferTimeoutTask: Task<Void, Never>?
+    /// 多选上传排队：当前传输结束后按顺序继续的本地（已入沙盘的）文件与目标目录。
+    private var uploadQueue: [(url: URL, directory: String)] = []
 
     /// Page cursor for the in-progress listing. Held across the page replies
     /// so a multi-page directory can be assembled without re-requesting page 0.
@@ -751,6 +753,7 @@ final class QDSKFileSession: ObservableObject {
             statusIsError = false
             clearTimeout()
             discardStagedCopy(of: active)
+            pumpUploadQueue()
         }
     }
 
@@ -773,6 +776,7 @@ final class QDSKFileSession: ObservableObject {
         statusText = "传输失败：\(reason)"
         statusIsError = true
         clearTimeout()
+        pumpUploadQueue()
     }
 
     // ---- download start ------------------------------------------------
@@ -837,6 +841,42 @@ final class QDSKFileSession: ObservableObject {
 
     // ---- upload start --------------------------------------------------
 
+    /// 多选上传入口：已复制进沙盤的文件排队，当前空闲时立刻开始第一个。
+    func enqueueUploads(_ urls: [URL], destinationDirectory: String) {
+        guard isAvailable else { return }
+        for url in urls {
+            uploadQueue.append((url: url, directory: destinationDirectory))
+        }
+        pumpUploadQueue()
+    }
+
+    /// 当前传输终止后继续队列里的下一个上传。
+    private func pumpUploadQueue() {
+        guard isAvailable else {
+            discardQueuedUploads()
+            return
+        }
+        guard transfer == nil || (transfer?.isTerminal ?? true) else { return }
+        guard !uploadQueue.isEmpty else { return }
+        let next = uploadQueue.removeFirst()
+        upload(localURL: next.url, destinationDirectory: next.directory)
+        if let active = transfer, !active.isTerminal { return }
+        // 这次 upload() 在发出去之前就没开始（参数校验失败 / 网络繁忙 / 已断开），
+        // 丢掉这份沙盘副本，异步继续下一个，避免在 failTransfer 里递归。
+        discardStagedFile(next.url)
+        DispatchQueue.main.async { [weak self] in
+            self?.pumpUploadQueue()
+        }
+    }
+
+    /// 丢弃尚未开始的上传的沙盘副本（用户取消 / 面板关闭时）。
+    private func discardQueuedUploads() {
+        for item in uploadQueue {
+            discardStagedFile(item.url)
+        }
+        uploadQueue.removeAll()
+    }
+
     /// Starts a push of a local file that the caller has ALREADY made
     /// security-scoped (see `upload(url:)`).
     func upload(localURL: URL, destinationDirectory: String) {
@@ -899,6 +939,7 @@ final class QDSKFileSession: ObservableObject {
 
     /// User-initiated abort. Always `kFileError` — see the header note.
     func cancelActiveTransfer() {
+        discardQueuedUploads()
         cancel(reason: "已取消。")
     }
 
@@ -955,6 +996,10 @@ final class QDSKFileSession: ObservableObject {
     /// directory does not grow by one full file per upload.
     private func discardStagedCopy(of transfer: QDSKTransfer) {
         guard let url = transfer.localURL else { return }
+        discardStagedFile(url)
+    }
+
+    private func discardStagedFile(_ url: URL) {
         // Only staging copies are ever stored here; a download's URL points
         // into Documents and is handled separately, so check the parent.
         guard url.deletingLastPathComponent().lastPathComponent == "XLinkUploads" else {
@@ -977,6 +1022,9 @@ final class QDSKFileSession: ObservableObject {
         statusText = message
         statusIsError = true
         clearTimeout()
+        DispatchQueue.main.async { [weak self] in
+            self?.pumpUploadQueue()
+        }
     }
 
     /// Clears the transient card so the next transfer starts from a clean slate.
@@ -1244,7 +1292,7 @@ struct FileTransferPanel: View {
                         capabilities: [
                             "浏览：列出被控端共享目录，分页读取。",
                             "下载：点一下条目存到本机，之后可以分享出去。",
-                            "上传：从「文件」里挑一个本地文件推到被控端。"
+                            "上传：从「文件」里挑一个或多个本地文件推到被控端。"
                         ],
                         actionTitle: nil,
                         action: nil)
@@ -1253,7 +1301,7 @@ struct FileTransferPanel: View {
         }
         .fileImporter(isPresented: $showImporter,
                       allowedContentTypes: [.item],
-                      allowsMultipleSelection: false) { result in
+                      allowsMultipleSelection: true) { result in
             handleImport(result)
         }
         .sheet(isPresented: $showShareSheet) {
@@ -1599,23 +1647,35 @@ struct FileTransferPanel: View {
         case .failure(let error):
             session.reportImportFailure(error.localizedDescription)
         case .success(let urls):
-            guard let url = urls.first else { return }
-            let scoped = url.startAccessingSecurityScopedResource()
-            defer {
-                if scoped { url.stopAccessingSecurityScopedResource() }
+            guard !urls.isEmpty else { return }
+            var stagedURLs: [URL] = []
+            var firstFailure: String?
+            for url in urls {
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer {
+                    if scoped { url.stopAccessingSecurityScopedResource() }
+                }
+                guard scoped else {
+                    if firstFailure == nil {
+                        firstFailure = "系统没有把这个文件的访问权限交给本 App，换一个位置再试。"
+                    }
+                    continue
+                }
+                guard let staged = QDSKFileSession.stageImportedFile(from: url) else {
+                    if firstFailure == nil {
+                        firstFailure = "没能把这个文件复制进 App 的沙盒，可能空间不足。"
+                    }
+                    continue
+                }
+                stagedURLs.append(staged)
             }
-            guard scoped else {
-                session.reportImportFailure(
-                    "系统没有把这个文件的访问权限交给本 App，换一个位置再试。")
-                return
+            if let firstFailure, stagedURLs.isEmpty {
+                session.reportImportFailure(firstFailure)
             }
-            guard let staged = QDSKFileSession.stageImportedFile(from: url) else {
-                session.reportImportFailure(
-                    "没能把这个文件复制进 App 的沙盒，可能空间不足。")
-                return
+            if !stagedURLs.isEmpty {
+                session.enqueueUploads(stagedURLs,
+                                       destinationDirectory: session.currentPath)
             }
-            session.upload(localURL: staged,
-                           destinationDirectory: session.currentPath)
         }
     }
 }

@@ -344,6 +344,7 @@ final class QDSKPowerSession: ObservableObject {
             }
             let mac = message.tail.prefix(6)
             reportedMAC = QDSKPowerSession.formatMAC(Data(mac))
+            LanWake.saveMAC(Data(mac))
             pendingRequestID = 0
             phase = .idle
             statusText = "已取得网卡地址，可以发送唤醒包了。"
@@ -545,6 +546,7 @@ struct PowerPanel: View {
     @StateObject private var session: QDSKPowerSession
     @State private var pendingConfirmation: PendingConfirmation?
     @State private var manualMAC: String = ""
+    @State private var lanWakeStatus: String?
 
     /// Which destructive action the confirmation dialog is asking about.
     /// `nil` means the dialog is down. `.confirmationDialog` wants a `Bool`
@@ -706,6 +708,19 @@ struct PowerPanel: View {
                 }
                 .disabled(session.phase.isBusy || wakeAddress == nil)
 
+                Button {
+                    sendLanWake()
+                } label: {
+                    Label("局域网广播唤醒（本机直接发）", systemImage: "dot.radiowaves.left.and.right")
+                }
+                .disabled(wakeAddress == nil)
+
+                if let lanWakeStatus {
+                    Text(lanWakeStatus)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
                 if session.didSendWake {
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: "questionmark.circle")
@@ -722,11 +737,18 @@ struct PowerPanel: View {
                 Text("唤醒")
             } footer: {
                 Text("唤醒包由被控端代为发出，因为手机通常不在同一网段。"
+                     + "「局域网广播唤醒」由本机直接发，只有 iPad 与电脑在同一 Wi-Fi/子网时有效，"
+                     + "不会跨路由器；跨网需要路由器转发 UDP 9 定向广播或局域网内常开设备代发。"
                      + "发出之后没有任何办法确认机器是否真的开机，"
                      + "所以这里只会说「已发送」，不会说「已开机」。")
             }
         }
         .listStyle(.insetGrouped)
+        .onAppear {
+            if manualMAC.isEmpty, let cached = LanWake.cachedMAC() {
+                manualMAC = QDSKPowerSession.formatMAC(cached)
+            }
+        }
     }
 
     private func countdownRow(op: QDSKControlOp, secondsLeft: Int) -> some View {
@@ -797,6 +819,16 @@ struct PowerPanel: View {
         // state changed under the tap and there is nothing useful to say.
         guard let address = wakeAddress else { return }
         session.sendWake(mac: address)
+    }
+
+    private func sendLanWake() {
+        guard let address = wakeAddress else { return }
+        let sent = LanWake.send(mac: address)
+        if sent > 0 {
+            lanWakeStatus = "已从本机向局域网广播 \(sent) 个唤醒包（需与电脑同一网络；无法确认是否开机）。"
+        } else {
+            lanWakeStatus = "没有发出去：本机没有可用的局域网 IPv4 接口（或未授权本地网络）。请在 Wi-Fi 下重试。"
+        }
     }
 
     private func run(_ confirmation: PendingConfirmation) {
