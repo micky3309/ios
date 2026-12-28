@@ -268,6 +268,7 @@ struct ContentView: View {
             onLookButtonToggle: { settings.lookOnDrag.toggle() },
             hardwarePointerEnabled: settings.hardwarePointerEnabled,
             pointerSensitivity: settings.pointerSensitivity,
+            pointerAccelerationEnabled: settings.pointerAccelerationEnabled,
             hardwareVideoDisplay: activeProtocol == .qdsk && sessionHardwareVideo,
             onHardwareKeyboardChanged: { attached in
                 hardwareKeyboardAttached = attached
@@ -919,6 +920,8 @@ private struct FramebufferRepresentable: UIViewRepresentable {
     var hardwarePointerEnabled: Bool = true
     /// 外接鼠标移动速度倍率。
     var pointerSensitivity: Double = 1.0
+    /// 指针加速（相对位移路径）。
+    var pointerAccelerationEnabled: Bool = true
     /// 硬件直通显示（AVSampleBufferDisplayLayer）；仅本次 QDSK 会话生效。
     var hardwareVideoDisplay: Bool = true
     /// 外接键盘连接状态回调。
@@ -932,6 +935,7 @@ private struct FramebufferRepresentable: UIViewRepresentable {
         installInputClosures(on: view)
         view.hardwarePointerEnabled = hardwarePointerEnabled
         view.pointerSensitivity = pointerSensitivity
+        view.pointerAccelerationEnabled = pointerAccelerationEnabled
         view.hardwareVideoDisplay = hardwareVideoDisplay
         view.onHardwareKeyboardChanged = onHardwareKeyboardChanged
         // Not installed in `installInputClosures`: that runs on every body pass,
@@ -1030,6 +1034,7 @@ private struct FramebufferRepresentable: UIViewRepresentable {
         uiView.onLookButtonToggle = onLookButtonToggle
         uiView.hardwarePointerEnabled = hardwarePointerEnabled
         uiView.pointerSensitivity = pointerSensitivity
+        uiView.pointerAccelerationEnabled = pointerAccelerationEnabled
         uiView.hardwareVideoDisplay = hardwareVideoDisplay
         uiView.onHardwareKeyboardChanged = onHardwareKeyboardChanged
         uiView.hostPaused = hostPaused

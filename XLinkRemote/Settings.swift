@@ -251,6 +251,8 @@ struct AppSettings: Equatable {
     var hardwarePointerEnabled: Bool = true
     /// 外接鼠标移动速度倍率（0.3–3.0）。
     var pointerSensitivity: Double = 1.0
+    /// 指针加速：相对位移路径上，移动越快倍率越高（模拟桌面鼠标手感）。
+    var pointerAccelerationEnabled: Bool = true
     /// 硬件直通显示：编码帧交给 AVSampleBufferDisplayLayer 直接解码显示
     /// （零拷贝、主线程不做解码）。关闭后回到原来的 CGImage 路径。
     var hardwareVideoDisplay: Bool = true
@@ -328,6 +330,7 @@ enum SettingsStore {
     private static let lookOnDragButtonKey = "xlink.lookOnDragButton"
     private static let hardwarePointerEnabledKey = "xlink.hardwarePointerEnabled"
     private static let pointerSensitivityKey = "xlink.pointerSensitivity"
+    private static let pointerAccelerationEnabledKey = "xlink.pointerAccelerationEnabled"
     private static let hardwareVideoDisplayKey = "xlink.hardwareVideoDisplay"
     private static let lookSensitivityKey = "xlink.lookSensitivity"
     private static let trackpadSensitivityKey = "xlink.trackpadSensitivity"
@@ -452,6 +455,9 @@ enum SettingsStore {
         if defaults.object(forKey: pointerSensitivityKey) != nil {
             settings.pointerSensitivity = defaults.double(forKey: pointerSensitivityKey)
         }
+        if defaults.object(forKey: pointerAccelerationEnabledKey) != nil {
+            settings.pointerAccelerationEnabled = defaults.bool(forKey: pointerAccelerationEnabledKey)
+        }
         if defaults.object(forKey: hardwareVideoDisplayKey) != nil {
             settings.hardwareVideoDisplay = defaults.bool(forKey: hardwareVideoDisplayKey)
         }
@@ -515,6 +521,7 @@ enum SettingsStore {
         defaults.set(settings.lookOnDragButton, forKey: lookOnDragButtonKey)
         defaults.set(settings.hardwarePointerEnabled, forKey: hardwarePointerEnabledKey)
         defaults.set(settings.pointerSensitivity, forKey: pointerSensitivityKey)
+        defaults.set(settings.pointerAccelerationEnabled, forKey: pointerAccelerationEnabledKey)
         defaults.set(settings.hardwareVideoDisplay, forKey: hardwareVideoDisplayKey)
         defaults.set(settings.lookSensitivity, forKey: lookSensitivityKey)
         defaults.set(settings.trackpadSensitivity, forKey: trackpadSensitivityKey)

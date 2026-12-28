@@ -441,11 +441,15 @@ struct PreferencePanel: View {
                           range: 0.3...3.0,
                           step: 0.1)
                 rowDivider
+                toggleRow("指针加速",
+                          subtitle: "移动越快倍率越高（模拟桌面鼠标手感）；关闭后按固定灵敏度移动",
+                          isOn: $settings.pointerAccelerationEnabled)
+                rowDivider
                 toggleRow("硬件直通显示",
                           subtitle: "编码帧直接交给显示层解码（零拷贝、主线程不做解码），降低解码延迟；切换后下次连接生效",
                           isOn: $settings.hardwareVideoDisplay)
                 rowDivider
-                noteRow("外接键盘/鼠标由 iPadOS 系统设置或直接插入配对（蓝牙、USB、妙控键盘/触控板），本 App 无需额外连接步骤。外接键盘连接后，用画面上的键盘按钮或菜单里的「键盘」聚焦隐藏输入框即可转发全部按键与输入法文本；未聚焦时物理按键直接按 Ctrl/Alt/方向键等映射发送。")
+                noteRow("外接键盘/鼠标由 iPadOS 系统设置或直接插入配对（蓝牙、USB、妙控键盘/触控板），本 App 无需额外连接步骤。外接键盘连接后直接打字即走系统输入法（拼音候选、中文经远端文本通道上屏，无需先弹出软键盘）；箭头、Ctrl/Alt/⌘ 快捷键按物理键转发；画面上的键盘按钮或菜单里的「键盘」可随时弹出/收起软键盘。")
             }
         }
     }

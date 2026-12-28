@@ -93,6 +93,8 @@ final class FramebufferView: UIView {
     }
     /// 外接鼠标移动速度倍率（0.3–3.0）。
     var pointerSensitivity: Double = 1.0
+    /// 指针加速：相对位移路径上移动越快倍率越高（模拟桌面鼠标手感）。
+    var pointerAccelerationEnabled: Bool = true
     /// 硬件直通显示开关：开启时 QDSK 编码帧交给 AVSampleBufferDisplayLayer
     /// 直接解码显示（零拷贝、不在主线程做解码），关闭时走原来的 CGImage 路径。
     var hardwareVideoDisplay: Bool = true {
@@ -162,6 +164,11 @@ final class FramebufferView: UIView {
     /// 软键盘是否真的显示在屏幕上。外接键盘连接时 `keyboardProxy.isFirstResponder`
     /// 可以为 true 而系统并未弹出软键盘，切换逻辑要靠它区分。
     private var softwareKeyboardShown = false
+    /// 外接键盘文本中继：隐藏输入框以「不强制弹软键盘」的方式聚焦，让 iPadOS
+    /// 的硬件键盘输入法（拼音候选、上屏文本）经 textField delegate 路由到远端。
+    private var hardwareTextEntryActive = false
+    /// 已按下尚未抬起的硬件按键（断连/切后台时统一释放，避免远端卡键）。
+    private var downHardwareKeys: [UInt32] = []
     private var keyboardShowObserver: NSObjectProtocol?
     private var keyboardHideObserver: NSObjectProtocol?
 
@@ -492,6 +499,10 @@ final class FramebufferView: UIView {
             queue: .main
         ) { [weak self] _ in
             self?.softwareKeyboardShown = true
+            // 软键盘出现时，硬件文本中继的聚焦状态不再成立（除非中继框自己就是第一响应者）。
+            if self?.keyboardProxy.isFirstResponder == false {
+                self?.hardwareTextEntryActive = false
+            }
         }
         keyboardHideObserver = NotificationCenter.default.addObserver(
             forName: UIResponder.keyboardWillHideNotification,
@@ -499,6 +510,7 @@ final class FramebufferView: UIView {
             queue: .main
         ) { [weak self] _ in
             self?.softwareKeyboardShown = false
+            self?.refreshHardwareTextEntry()
         }
         setupPointerBridge()
 
@@ -529,6 +541,7 @@ final class FramebufferView: UIView {
             queue: .main
         ) { [weak self] _ in
             self?.releaseFloatingControls()
+            self?.releaseHardwareInputs()
         }
     }
 
@@ -1491,7 +1504,19 @@ final class FramebufferView: UIView {
             DispatchQueue.main.async { self?.refreshHardwarePointerState() }
         }
         pointerBridge.onKeyboardChanged = { [weak self] attached in
-            DispatchQueue.main.async { self?.onHardwareKeyboardChanged?(attached) }
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.onHardwareKeyboardChanged?(attached)
+                if attached {
+                    self.refreshHardwareTextEntry()
+                } else {
+                    // 外接键盘断开：释放所有按键并退出文本中继，按键交还画面视图。
+                    self.releaseHardwareInputs()
+                    if self.keyboardProxy.isFirstResponder {
+                        self.keyboardProxy.resignFirstResponder()
+                    }
+                }
+            }
         }
         pointerBridge.start()
         refreshHardwarePointerState()
@@ -1527,6 +1552,29 @@ final class FramebufferView: UIView {
         }
     }
 
+    /// 硬件按键按下：去重后记录，便于断连/切后台时按相反顺序释放。
+    private func pressHardwareKey(_ keysym: UInt32) {
+        guard !downHardwareKeys.contains(keysym) else { return }
+        downHardwareKeys.append(keysym)
+        onKey?(keysym, true)
+    }
+
+    private func releaseHardwareKey(_ keysym: UInt32) {
+        if let index = downHardwareKeys.firstIndex(of: keysym) {
+            downHardwareKeys.remove(at: index)
+        }
+        onKey?(keysym, false)
+    }
+
+    /// 释放所有已按下的硬件按键/鼠标按钮（外接设备断开、App 切后台、视图移除时）。
+    private func releaseHardwareInputs() {
+        for keysym in downHardwareKeys.reversed() {
+            onKey?(keysym, false)
+        }
+        downHardwareKeys.removeAll()
+        releaseHardwareButtons()
+    }
+
     /// 鼠标移动：按视图点 → 画面像素换算成整数步进（余数留到下一次），
     /// 更新本地光标，并经相对通道发给被控端（VNC 没有相对通道时发绝对移动）。
     private func hardwareMouseMoved(dx: Double, dy: Double) {
@@ -1539,8 +1587,12 @@ final class FramebufferView: UIView {
               mapper.framebufferWidth > 0, mapper.framebufferHeight > 0,
               let current = cursorPoint else { return }
         let sensitivity = CGFloat(min(max(pointerSensitivity, 0.3), 3.0))
-        let exactX = CGFloat(dx) * sensitivity * CGFloat(mapper.framebufferWidth) / imageRect.width + cursorRemainder.x
-        let exactY = CGFloat(dy) * sensitivity * CGFloat(mapper.framebufferHeight) / imageRect.height + cursorRemainder.y
+        // 指针加速：移动越快倍率越高（1.0×–1.8×），模拟桌面鼠标手感；关掉后固定灵敏度。
+        let speed = hypot(CGFloat(dx), CGFloat(dy))
+        let acceleration = pointerAccelerationEnabled ? 1.0 + min(1.5, speed / 40.0) * 0.8 : 1.0
+        let gain = sensitivity * acceleration
+        let exactX = CGFloat(dx) * gain * CGFloat(mapper.framebufferWidth) / imageRect.width + cursorRemainder.x
+        let exactY = CGFloat(dy) * gain * CGFloat(mapper.framebufferHeight) / imageRect.height + cursorRemainder.y
         let stepX = Int(exactX.rounded(.towardZero))
         let stepY = Int(exactY.rounded(.towardZero))
         cursorRemainder = CGPoint(x: exactX - CGFloat(stepX), y: exactY - CGFloat(stepY))
@@ -1685,6 +1737,8 @@ final class FramebufferView: UIView {
                                  charactersIgnoringModifiers: key.charactersIgnoringModifiers) != nil else {
             return false
         }
+        // ⌘ 组合键（⌘C/⌘V/⌘A/⌘Z…）是快捷键，不是文本输入：直接按 keysym 发给远端。
+        if key.modifierFlags.contains(.command) { return true }
         if key.characters.isEmpty { return true }
         for scalar in key.characters.unicodeScalars {
             if scalar.value >= 0xF700 && scalar.value <= 0xF8FF { return true }
@@ -1704,32 +1758,57 @@ final class FramebufferView: UIView {
             }
             let modifiers = InputMapper.modifierKeysyms(for: key.modifierFlags)
             if began {
-                for modifier in modifiers { onKey?(modifier, true) }
-                onKey?(keysym, true)
+                for modifier in modifiers { pressHardwareKey(modifier) }
+                pressHardwareKey(keysym)
             } else {
-                onKey?(keysym, false)
-                for modifier in modifiers.reversed() { onKey?(modifier, false) }
+                releaseHardwareKey(keysym)
+                for modifier in modifiers.reversed() { releaseHardwareKey(modifier) }
             }
         }
     }
 
     /// True while the system keyboard is up.
-    var isSoftwareKeyboardVisible: Bool { return keyboardProxy.isFirstResponder }
+    var isSoftwareKeyboardVisible: Bool {
+        return keyboardProxy.isFirstResponder && !hardwareTextEntryActive
+    }
+
+    /// 外接键盘连接且软键盘未显示时，把隐藏输入框以「硬件文本中继」方式聚焦：
+    /// 不解除硬件键盘抑制、不弹软键盘，只借它让 iPadOS 输入法处理硬件键盘按键
+    /// （拼音候选、中文/全角文本经 handleCommittedText 到远端；箭头/修饰键仍由
+    /// KeyRelayTextField 直接按 keysym 转发）。仅当画面视图当前持有焦点时才接管，
+    /// 不会从设置面板的其它输入框抢焦点。
+    private func refreshHardwareTextEntry() {
+        guard window != nil else { return }
+        let mustRelay = pointerBridge.hardwareKeyboardAttached && !isSoftwareKeyboardVisible
+        if mustRelay {
+            guard !keyboardProxy.isFirstResponder, isFirstResponder, !hardwareTextEntryActive else { return }
+            keyboardProxy.text = nil
+            keyboardProxy.forcesSoftwareKeyboard = false
+            hardwareTextEntryActive = keyboardProxy.becomeFirstResponder()
+            if !hardwareTextEntryActive { _ = becomeFirstResponder() }
+        } else if hardwareTextEntryActive, !isSoftwareKeyboardVisible {
+            hardwareTextEntryActive = false
+            keyboardProxy.resignFirstResponder()
+        }
+    }
 
     /// 切换输入焦点（键盘按钮 / 菜单里的键盘按钮都走这里）：
     /// 没弹出就聚焦隐藏输入框（软键盘 + 外接键盘都会开始转发按键），
     /// 已弹出就收起。返回切换后是否处于「已聚焦」状态。
     @discardableResult
     func toggleSoftwareKeyboard() -> Bool {
-        if keyboardProxy.isFirstResponder {
-            if softwareKeyboardShown {
-                keyboardProxy.resignFirstResponder()
-                return false
-            }
-            // 已聚焦但系统没有弹出软键盘（外接键盘连接时 iPadOS 会抑制它）：
+        if isSoftwareKeyboardVisible {
+            keyboardProxy.resignFirstResponder()
+            return false
+        }
+        if hardwareTextEntryActive || keyboardProxy.isFirstResponder {
+            // 外接键盘文本中继已聚焦（系统没弹软键盘），或已聚焦但软键盘未出现：
             // 解除抑制并刷新输入视图，让输入法键盘出来，而不是把焦点收掉。
+            hardwareTextEntryActive = false
+            keyboardProxy.forcesSoftwareKeyboard = true
             KeyboardForcer.forceSoftwareKeyboard()
             keyboardProxy.reloadInputViews()
+            onKeyboardVisibilityChanged?(true)
             return true
         }
         guard window != nil else { return false }
@@ -1746,6 +1825,8 @@ final class FramebufferView: UIView {
     private func focusKeyboardProxy() -> Bool {
         guard window != nil else { return false }
         keyboardProxy.text = nil
+        keyboardProxy.forcesSoftwareKeyboard = true
+        hardwareTextEntryActive = false
         // 外接键盘连接时 iPadOS 会抑制软键盘；先解除抑制再聚焦。
         KeyboardForcer.forceSoftwareKeyboard()
         let ok = keyboardProxy.becomeFirstResponder()
@@ -1763,6 +1844,7 @@ final class FramebufferView: UIView {
         if visible {
             _ = focusKeyboardProxy()
         } else {
+            hardwareTextEntryActive = false
             keyboardProxy.resignFirstResponder()
         }
     }
@@ -1807,6 +1889,21 @@ final class FramebufferView: UIView {
         send(text: text)
     }
 
+    /// 物理按键上无法映射成 keysym 的可打印文本（输入法组合键、emoji 等）：
+    /// 过滤控制字符与 U+F700–U+F8FF 私有区功能键，返回可上屏的文本。
+    private func printableText(for key: UIKey) -> String? {
+        let text = key.characters
+        guard !text.isEmpty else { return nil }
+        var scalars = String.UnicodeScalarView()
+        for scalar in text.unicodeScalars {
+            let value = scalar.value
+            if value < 0x20 || value == 0x7F { continue }
+            if value >= 0xF700 && value <= 0xF8FF { continue }
+            scalars.append(scalar)
+        }
+        return scalars.isEmpty ? nil : String(scalars)
+    }
+
     /// `.editingChanged` 入口：本地文本变了就尝试取「已上屏」文本（组词中的
     /// marked text 不算）。
     @objc private func keyboardTextChanged(_ field: UITextField) {
@@ -1830,8 +1927,14 @@ final class FramebufferView: UIView {
         // SwiftUI wrapper asks for this when a connection becomes active.
         // Not while the software keyboard owns focus: stealing it back would
         // dismiss the keyboard the user just asked for.
-        if window != nil, !isSoftwareKeyboardVisible {
-            _ = becomeFirstResponder()
+        if window != nil {
+            if !isSoftwareKeyboardVisible {
+                _ = becomeFirstResponder()
+                refreshHardwareTextEntry()
+            }
+        } else {
+            releaseHardwareInputs()
+            hardwareTextEntryActive = false
         }
     }
 
@@ -1843,6 +1946,10 @@ final class FramebufferView: UIView {
                 for: key,
                 characters: key.characters,
                 charactersIgnoringModifiers: key.charactersIgnoringModifiers) else {
+                if let text = printableText(for: key) {
+                    handled = true
+                    handleCommittedText(text)
+                }
                 continue
             }
             handled = true
@@ -1852,9 +1959,9 @@ final class FramebufferView: UIView {
             // release of a physical keysym.
             let modifiers = InputMapper.modifierKeysyms(for: key.modifierFlags)
             for modifier in modifiers {
-                onKey?(modifier, true)
+                pressHardwareKey(modifier)
             }
-            onKey?(keysym, true)
+            pressHardwareKey(keysym)
         }
         if !handled {
             super.pressesBegan(presses, with: event)
@@ -1872,12 +1979,12 @@ final class FramebufferView: UIView {
                 continue
             }
             handled = true
-            onKey?(keysym, false)
+            releaseHardwareKey(keysym)
             // Release modifiers in reverse order so nested combinations unwind
             // the way they were pressed.
             let modifiers = InputMapper.modifierKeysyms(for: key.modifierFlags)
             for modifier in modifiers.reversed() {
-                onKey?(modifier, false)
+                releaseHardwareKey(modifier)
             }
         }
         if !handled {
@@ -1897,8 +2004,12 @@ final class FramebufferView: UIView {
                 charactersIgnoringModifiers: key.charactersIgnoringModifiers) else {
                 continue
             }
+            releaseHardwareKey(keysym)
+        }
+        for keysym in downHardwareKeys.reversed() {
             onKey?(keysym, false)
         }
+        downHardwareKeys.removeAll()
         super.pressesCancelled(presses, with: event)
     }
 }
@@ -1938,6 +2049,10 @@ extension FramebufferView: UITextFieldDelegate {
     }
 
     func textFieldDidBeginEditing(_ textField: UITextField) {
+        if let relay = textField as? KeyRelayTextField, !relay.forcesSoftwareKeyboard {
+            // 外接键盘文本中继：没有软键盘，不报告「键盘已弹出」。
+            return
+        }
         onKeyboardVisibilityChanged?(true)
     }
 
@@ -1947,10 +2062,16 @@ extension FramebufferView: UITextFieldDelegate {
     }
 
     func textFieldDidEndEditing(_ textField: UITextField) {
-        onKeyboardVisibilityChanged?(false)
+        let forced = (textField as? KeyRelayTextField)?.forcesSoftwareKeyboard ?? true
+        hardwareTextEntryActive = false
+        if forced {
+            onKeyboardVisibilityChanged?(false)
+        }
         // Hand the hardware-keyboard path its first responder back; while the
         // field owned it, `pressesBegan` never reached this view.
         _ = becomeFirstResponder()
+        // 软键盘收起后若仍接着外接键盘，重新进入硬件文本中继。
+        DispatchQueue.main.async { [weak self] in self?.refreshHardwareTextEntry() }
     }
 }
 
@@ -1969,6 +2090,9 @@ final class KeyRelayTextField: UITextField {
 
     /// Fired once per delete-key press.
     var onDeleteBackward: (() -> Void)?
+    /// true：聚焦时强制弹出软件键盘（画面/菜单的键盘按钮）；
+    /// false：作为外接键盘的文本中继（不强制软键盘，文字交给系统输入法处理）。
+    var forcesSoftwareKeyboard = true
     /// 宿主视图：方向键/功能键/修饰键在这里被截下来直接按 keysym 发给远端，
     /// 可打印字符仍走文本输入（输入法、外接键盘字符都走 delegate）。
     weak var host: FramebufferView?
@@ -1984,6 +2108,13 @@ final class KeyRelayTextField: UITextField {
             return
         }
         onDeleteBackward?()
+    }
+
+    /// 隐藏输入框不响应本地编辑命令：⌘C/⌘V/⌘A/⌘Z 等快捷键经 presses 转发到远端。
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        let localEditing: Set<String> = ["copy:", "cut:", "paste:", "select:", "selectAll:", "delete:"]
+        if localEditing.contains(NSStringFromSelector(action)) { return false }
+        return super.canPerformAction(action, withSender: sender)
     }
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {

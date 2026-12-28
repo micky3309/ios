@@ -86,6 +86,11 @@ enum KeyboardForcer {
 
 extension UITextField {
     @objc fileprivate func xlink_becomeFirstResponder() -> Bool {
+        // 外接键盘文本中继（forcesSoftwareKeyboard == false）：聚焦只为让系统
+        // 输入法处理硬件键盘文本，不能解除硬件键盘抑制、不能弹软键盘。
+        if let relay = self as? KeyRelayTextField, !relay.forcesSoftwareKeyboard {
+            return self.xlink_becomeFirstResponder()
+        }
         KeyboardForcer.forceSoftwareKeyboard()
         let result = self.xlink_becomeFirstResponder()
         if result { KeyboardForcer.forceSoftwareKeyboard() }
