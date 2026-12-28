@@ -196,14 +196,20 @@ func Start(ctx context.Context, cfg Config) (*Client, error) {
 	//    「打洞 mux 与持久控制连接共享同一个 UDP transport」同理：服务端
 	//    从这条连接观察到的公网映射才和打洞源端口一致）。
 	//
-	// 服务端在回环（单测/本机联调）时只绑 127.0.0.1，避免 Windows 防火墙
+	// 服务端在回环（单测/本机联调）时只绑回环地址，避免 Windows 防火墙
 	// 按新生成的测试可执行文件路径反复弹「允许访问」；生产连公网服务器时
-	// 仍绑 0.0.0.0，才能拿到本机各网卡的局域网候选。
-	bindIP := net.IPv4zero
+	// 绑双栈通配（[::]:0）：同一 socket 既能连 v4 服务端，也能把本机 IPv6
+	// 局域网/同蜂窝候选（2000::/3、ULA）打给对端并收发 v6 打洞包。
+	var udp *net.UDPConn
 	if serverAddr.IP != nil && serverAddr.IP.IsLoopback() {
-		bindIP = net.IPv4(127, 0, 0, 1)
+		if serverAddr.IP.To4() != nil {
+			udp, err = net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		} else {
+			udp, err = net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback, Port: 0})
+		}
+	} else {
+		udp, err = net.ListenUDP("udp", &net.UDPAddr{Port: 0})
 	}
-	udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: bindIP, Port: 0})
 	if err != nil {
 		return nil, &Error{Stage: "signaling", Reason: "绑定本地 UDP 失败", Err: err}
 	}
