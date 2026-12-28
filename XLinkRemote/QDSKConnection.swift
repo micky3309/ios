@@ -282,6 +282,9 @@ final class QDSKConnection: QDSKChannel {
     /// Delivered on the main queue when the host's `paused=` flag flips (UAC /
     /// secure-desktop capture pause). Only changes are reported.
     var onHostPaused: ((Bool) -> Void)?
+    /// Delivered on the main queue: the host's pointer position in stream
+    /// pixels (`FT_CURSOR`), sent to peers that granted `.cursorSync`.
+    var onCursorSync: ((QDSK.CursorSync) -> Void)?
     /// Delivered on the main queue.
     var onLog: ((String) -> Void)?
     /// The capability bits the host granted (`FT_CAPS`), delivered on the main
@@ -787,9 +790,17 @@ final class QDSKConnection: QDSKChannel {
                 }
             }
 
-        case .cursor, .cursorImage:
-            // Remote cursor overlay is not drawn yet; the local pointer is used
-            // instead. Ignored rather than logged, since it is per-frame.
+        case .cursor:
+            // 主机回报真实光标位置（stream 像素）：把本地指针锚点对齐过去，
+            // 避免相对位移/边界钳制累计误差后“点不到看到的光标”。
+            if let sync = QDSK.parseCursorSync(body) {
+                DispatchQueue.main.async { [weak self] in
+                    self?.onCursorSync?(sync)
+                }
+            }
+
+        case .cursorImage:
+            // 光标位图暂不绘制：主机把指针合入画面，或客户端用本地箭头。
             break
 
         case .audioConfig:

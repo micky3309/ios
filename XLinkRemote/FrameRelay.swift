@@ -59,6 +59,12 @@ final class FrameRelay: ObservableObject {
         return view?.toggleSoftwareKeyboard() ?? false
     }
 
+    /// Snap the pointer anchor to the host's reported cursor position
+    /// (`FT_CURSOR`, stream pixels). Main thread.
+    func syncCursorFromHost(x: Int, y: Int) {
+        view?.syncCursorFromHost(x: x, y: y)
+    }
+
     /// Point the relay at the live view. Called from `makeUIView` (first
     /// appearance) and `updateUIView` (re-attach after a recreate), and
     /// immediately replays the current image so the view never starts blank

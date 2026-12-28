@@ -156,6 +156,14 @@ final class FramebufferView: UIView {
     private var hardwarePointerActive = false
     private var hardwareButtonsDown: Set<PointerInputController.Button> = []
     private var pointerInteraction: UIPointerInteraction?
+    /// 悬停指针（外接鼠标/触控板）的绝对位置是否可用：一旦收到过 hover 事件，
+    /// 指针移动就走绝对定位，不再依赖相对位移估算光标位置。
+    private var hoverPointerCapable = false
+    /// 软键盘是否真的显示在屏幕上。外接键盘连接时 `keyboardProxy.isFirstResponder`
+    /// 可以为 true 而系统并未弹出软键盘，切换逻辑要靠它区分。
+    private var softwareKeyboardShown = false
+    private var keyboardShowObserver: NSObjectProtocol?
+    private var keyboardHideObserver: NSObjectProtocol?
 
     /// Relay for the software keyboard: an invisible one-point text field that
     /// can become first responder and raise the system keyboard.
@@ -478,6 +486,20 @@ final class FramebufferView: UIView {
                                 for: .editingChanged)
         addSubview(keyboardProxy)
         observeKeyboardFrame()
+        keyboardShowObserver = NotificationCenter.default.addObserver(
+            forName: UIResponder.keyboardWillShowNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.softwareKeyboardShown = true
+        }
+        keyboardHideObserver = NotificationCenter.default.addObserver(
+            forName: UIResponder.keyboardWillHideNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.softwareKeyboardShown = false
+        }
         setupPointerBridge()
 
         // The two button pads sit on top of everything, including the picture.
@@ -512,6 +534,12 @@ final class FramebufferView: UIView {
 
     deinit {
         if let observer = keyboardFrameObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let observer = keyboardShowObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let observer = keyboardHideObserver {
             NotificationCenter.default.removeObserver(observer)
         }
         if let observer = backgroundObserver {
@@ -866,6 +894,12 @@ final class FramebufferView: UIView {
         for recognizer in [pan, tap, twoFingerTap, twoFingerPan, threeFingerTap] {
             recognizer.delegate = self
         }
+
+        // 外接鼠标/触控板悬停：拿到指针在视图中的绝对位置，据此把远程光标
+        // 对齐到指针所在处（点哪就是哪）。
+        let hover = UIHoverGestureRecognizer(target: self, action: #selector(handleHover(_:)))
+        hover.delegate = self
+        addGestureRecognizer(hover)
 
         // Pan must win over tap once the finger travels; tap only fires when it
         // does not. UIKit resolves this itself, but making the dependency
@@ -1497,6 +1531,9 @@ final class FramebufferView: UIView {
     /// 更新本地光标，并经相对通道发给被控端（VNC 没有相对通道时发绝对移动）。
     private func hardwareMouseMoved(dx: Double, dy: Double) {
         guard hardwarePointerEnabled else { return }
+        // 悬停位置可用时，指针位置由 handleHover 的绝对坐标决定，不叠加相对
+        // 位移（否则每移动一次会走两份距离）。
+        guard !hoverPointerCapable else { return }
         ensureCursorPoint()
         guard imageRect.width > 0, imageRect.height > 0,
               mapper.framebufferWidth > 0, mapper.framebufferHeight > 0,
@@ -1550,6 +1587,52 @@ final class FramebufferView: UIView {
         for _ in 0..<clicks {
             click(button: button.rawValue, at: point)
         }
+    }
+
+    /// 悬停指针的绝对位置（外接鼠标或触控板移动指针时持续触发）。
+    /// 直接发绝对坐标：光标停在指针所在处，不会因为画面缩放、鼠标加速或
+    /// 屏幕边缘钳制而逐步漂移——点击落在哪，主机光标准在哪。
+    @objc private func handleHover(_ recognizer: UIHoverGestureRecognizer) {
+        guard hardwarePointerEnabled else { return }
+        switch recognizer.state {
+        case .began, .changed:
+            hoverPointerCapable = true
+            let location = recognizer.location(in: self)
+            // 悬浮控件（虚拟键、鼠标键、菜单等）上方的指针不移动远程光标。
+            guard !isOverFloatingControl(location) else { return }
+            guard let point = framebufferPoint(for: location) else { return }
+            if let current = cursorPoint, current.x == point.x, current.y == point.y { return }
+            cursorPoint = point
+            cursorRemainder = .zero
+            updateCursorLayer()
+            sendPointer(button: pointerState.mask, at: point)
+        default:
+            break
+        }
+    }
+
+    /// 一个视图坐标点是否落在悬浮控件上（沿 hit-test 结果向上找标记协议）。
+    private func isOverFloatingControl(_ location: CGPoint) -> Bool {
+        guard let hit = hitTest(location, with: nil), hit !== self else { return false }
+        var view: UIView? = hit
+        while let current = view {
+            if current is FloatingControlView { return true }
+            if current === self { return false }
+            view = current.superview
+        }
+        return false
+    }
+
+    /// 被控端回报的真实光标位置（FT_CURSOR，stream 像素）：对齐本地锚点，
+    /// 相对位移与边界钳制累计的误差在这里被纠正。
+    func syncCursorFromHost(x: Int, y: Int) {
+        guard mapper.framebufferWidth > 0, mapper.framebufferHeight > 0 else { return }
+        let point = (x: min(max(x, 0), mapper.framebufferWidth - 1),
+                     y: min(max(y, 0), mapper.framebufferHeight - 1))
+        if let current = cursorPoint, current.x == point.x, current.y == point.y { return }
+        cursorPoint = point
+        cursorRemainder = .zero
+        updateCursorLayer()
     }
 
     // MARK: 硬件直通显示（AVSampleBufferDisplayLayer）
@@ -1639,8 +1722,15 @@ final class FramebufferView: UIView {
     @discardableResult
     func toggleSoftwareKeyboard() -> Bool {
         if keyboardProxy.isFirstResponder {
-            keyboardProxy.resignFirstResponder()
-            return false
+            if softwareKeyboardShown {
+                keyboardProxy.resignFirstResponder()
+                return false
+            }
+            // 已聚焦但系统没有弹出软键盘（外接键盘连接时 iPadOS 会抑制它）：
+            // 解除抑制并刷新输入视图，让输入法键盘出来，而不是把焦点收掉。
+            KeyboardForcer.forceSoftwareKeyboard()
+            keyboardProxy.reloadInputViews()
+            return true
         }
         guard window != nil else { return false }
         if focusKeyboardProxy() { return true }
@@ -1656,8 +1746,13 @@ final class FramebufferView: UIView {
     private func focusKeyboardProxy() -> Bool {
         guard window != nil else { return false }
         keyboardProxy.text = nil
+        // 外接键盘连接时 iPadOS 会抑制软键盘；先解除抑制再聚焦。
+        KeyboardForcer.forceSoftwareKeyboard()
         let ok = keyboardProxy.becomeFirstResponder()
-        if ok { onKeyboardVisibilityChanged?(true) }
+        if ok {
+            KeyboardForcer.forceSoftwareKeyboard()
+            onKeyboardVisibilityChanged?(true)
+        }
         return ok
     }
 
@@ -1952,6 +2047,9 @@ extension FramebufferView: UIGestureRecognizerDelegate {
     /// exclusivity is exactly what is wanted.
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                            shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer is UIHoverGestureRecognizer || other is UIHoverGestureRecognizer {
+            return true
+        }
         guard touchpadMode else { return false }
         let pair: [UIGestureRecognizer] = [gestureRecognizer, other]
         let hasLongPress = pair.contains { $0 is UILongPressGestureRecognizer }

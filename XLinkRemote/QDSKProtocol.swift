@@ -1349,6 +1349,31 @@ extension QDSK {
 
     // ---- FILE -----------------------------------------------------------
 
+    // ---- CURSOR ---------------------------------------------------------
+
+    /// `FT_CURSOR`: where the host's pointer actually is, in stream pixels.
+    /// The host sends it to clients that granted `.cursorSync`; the client can
+    /// snap its local cursor to it so relative moves and clicks never drift.
+    struct CursorSync: Equatable {
+        let x: Int
+        let y: Int
+        let relativeMode: Bool
+    }
+
+    /// Layout (little-endian): u16 version, u16 flags, i32 x, i32 y.
+    /// `flags & 0x0001` means x/y are valid; `flags & 0x0002` means the host is
+    /// in relative-pointer mode.
+    static func parseCursorSync(_ body: Data) -> CursorSync? {
+        var reader = QDSKReader(body)
+        guard let version = reader.u16(),
+              let flags = reader.u16(),
+              let x = reader.i32(),
+              let y = reader.i32(),
+              version == 1,
+              (flags & 0x0001) != 0 else { return nil }
+        return CursorSync(x: Int(x), y: Int(y), relativeMode: (flags & 0x0002) != 0)
+    }
+
     /// The shared 20-byte `FileMsg` prefix.
     private static func fileHeader(op: QDSKFileOp,
                                    flags: UInt16,

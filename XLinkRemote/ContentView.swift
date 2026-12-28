@@ -723,6 +723,11 @@ struct ContentView: View {
             self.hostPaused = paused
         }
 
+        channel.onCursorSync = { [self] sync in
+            // 主机回报真实光标位置：对齐本地指针锚点，消除相对位移累计误差。
+            frameRelay.syncCursorFromHost(x: sync.x, y: sync.y)
+        }
+
         qdskConnection = channel
         return channel
     }

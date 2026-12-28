@@ -11,6 +11,11 @@ import SwiftUI
 @main
 struct XLinkRemoteApp: App {
 
+    init() {
+        // 外接键盘连接时也要能弹出软键盘（中文输入法/屏幕打字）。
+        KeyboardForcer.install()
+    }
+
     var body: some Scene {
         WindowGroup {
             ContentView()

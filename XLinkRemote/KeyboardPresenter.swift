@@ -42,9 +42,16 @@ enum RenamePrompt {
                 onCommit(String(name.prefix(24)))
             })
             host.present(alert, animated: true) {
-                // Belt and braces: UIKit usually focuses the field itself when
-                // the alert appears; ask again once the presentation finished.
-                alert.textFields?.first?.becomeFirstResponder()
+                // 系统在连接外接键盘时会抑制软键盘：强制解除，然后聚焦。
+                KeyboardForcer.forceSoftwareKeyboard()
+                _ = alert.textFields?.first?.becomeFirstResponder()
+                // 弹窗动画结束后的焦点击中率并不总是 100%，补一次。
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak alert] in
+                    guard let alert = alert, alert.presentingViewController != nil,
+                          let field = alert.textFields?.first, !field.isFirstResponder else { return }
+                    KeyboardForcer.forceSoftwareKeyboard()
+                    _ = field.becomeFirstResponder()
+                }
             }
         }
     }
