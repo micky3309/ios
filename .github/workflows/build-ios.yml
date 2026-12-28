@@ -64,7 +64,7 @@ jobs:
         # 被 GitHub 标成 unsupported（"configuration macos-14-arm64-us-default is
         # not supported", steps=0）；macos-13 已下线，job 永远 queued，把整个 run
         # 卡在 queued 上（自动重试脚本因此干等 1 小时）。删掉这两个池。
-        runner: [macos-15-intel, macos-15, macos-26, macos-26-intel, macos-15-large, macos-15-xlarge]
+        runner: [macos-15-intel, macos-15, macos-26, macos-26-intel]
     runs-on: ${{ matrix.runner }}
 
     # Writing the failure log to the ci-logs branch needs more than the default
