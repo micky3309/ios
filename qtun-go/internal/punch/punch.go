@@ -41,6 +41,32 @@ const (
 	PacketSize      = 12
 )
 
+// 探针节奏（建链优化）：首包立刻发出，不再干等第一个 Interval；前
+// fastProbeCount 个探针用常规间隔的 1/4（下限 20ms）快速重发，尽快撞开
+// 双方 NAT 的映射；之后回到常规间隔。打洞靠「双方同时开门」收敛，省掉的
+// 这 200ms 正好是 3–5 秒直连预算里的一整轮探针窗口。
+const fastProbeCount = 10
+
+// fastProbeInterval 返回快速起步阶段的探针间隔。
+func fastProbeInterval(interval time.Duration) time.Duration {
+	fast := interval / 4
+	if fast < 20*time.Millisecond {
+		fast = 20 * time.Millisecond
+	}
+	if fast > interval {
+		fast = interval
+	}
+	return fast
+}
+
+// probeDelay 返回已经发出 sent 个探针之后，到下一个探针的等待时间。
+func probeDelay(sent int, fast, interval time.Duration) time.Duration {
+	if sent < fastProbeCount {
+		return fast
+	}
+	return interval
+}
+
 var (
 	// ErrNotProbe 表示收到的字节不是打洞探针包（可能只是杂包）。
 	ErrNotProbe = errors.New("punch: 不是打洞探针包")
@@ -198,7 +224,18 @@ func Punch(ctx context.Context, io IO, opt Options) Result {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		tk := time.NewTicker(opt.Interval)
+		send := func() {
+			// 同时朝所有候选打：对称 NAT 靠"同时开门"撞上。
+			n := nonce.Add(1)
+			b := (Packet{Kind: KindProbe, Token: opt.Token, Nonce: n}).Encode()
+			for _, a := range opt.PeerAddrs {
+				_, _ = io.SendTo(b, a)
+			}
+		}
+		fast := fastProbeInterval(opt.Interval)
+		send()
+		sent := 1
+		tk := time.NewTimer(fast)
 		defer tk.Stop()
 		for {
 			select {
@@ -206,13 +243,9 @@ func Punch(ctx context.Context, io IO, opt Options) Result {
 				return
 			case <-tk.C:
 			}
-			// 同时朝所有候选打：对称 NAT 靠"同时开门"撞上。
-			n := nonce.Add(1)
-			pkt := Packet{Kind: KindProbe, Token: opt.Token, Nonce: n}
-			b := pkt.Encode()
-			for _, a := range opt.PeerAddrs {
-				_, _ = io.SendTo(b, a)
-			}
+			send()
+			sent++
+			tk.Reset(probeDelay(sent, fast, opt.Interval))
 		}
 	}()
 

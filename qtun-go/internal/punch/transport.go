@@ -312,7 +312,17 @@ func PunchWithMux(ctx context.Context, m *Mux, opt Options) Result {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		tk := time.NewTicker(opt.Interval)
+		send := func() {
+			n := nonce.Add(1)
+			b := Packet{Kind: KindProbe, Token: opt.Token, Nonce: n}.Encode()
+			for _, a := range opt.PeerAddrs {
+				_, _ = m.SendTo(b, a)
+			}
+		}
+		fast := fastProbeInterval(opt.Interval)
+		send() // 首包立刻发出（建链优化）
+		sent := 1
+		tk := time.NewTimer(fast)
 		defer tk.Stop()
 		for {
 			select {
@@ -320,11 +330,9 @@ func PunchWithMux(ctx context.Context, m *Mux, opt Options) Result {
 				return
 			case <-tk.C:
 			}
-			n := nonce.Add(1)
-			b := Packet{Kind: KindProbe, Token: opt.Token, Nonce: n}.Encode()
-			for _, a := range opt.PeerAddrs {
-				_, _ = m.SendTo(b, a)
-			}
+			send()
+			sent++
+			tk.Reset(probeDelay(sent, fast, opt.Interval))
 		}
 	}()
 

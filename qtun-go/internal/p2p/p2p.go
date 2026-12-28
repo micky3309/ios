@@ -55,7 +55,8 @@ const (
 	// dialRetry 是 Dial 的重试间隔。对端的 QUIC 监听可能比本端 Dial
 	// 晚几毫秒建起来（它在自己打洞成功之后才 Listen），QUIC 会重传，
 	// 但重传间隔是 1s 级，主动重试能把切换延迟压到百毫秒级。
-	dialRetry = 300 * time.Millisecond
+	// 建链优化：300ms → 150ms，把打洞成功到 QUIC 握手完成之间的空等再砍一半。
+	dialRetry = 150 * time.Millisecond
 )
 
 // Identity 是本端一次打洞用的临时身份（自签证书 + 指纹）。
@@ -381,10 +382,18 @@ func asUDP(a net.Addr) (*net.UDPAddr, bool) {
 //
 // datagram 必须显式打开（QUIC 默认没有 datagram 扩展），UDP 隧道
 // 靠它走；其余给一个够用但不夸张的窗口。
+//
+// 空闲超时与保活 deliberately 调小：P2P 链路被阻断（丢包/UDP 被封/切网）
+// 时，两端无法收到对端任何包，QUIC 会在 min(双方 MaxIdleTimeout) 后关闭
+// 连接，直连内核的 watchLink 立刻上报 relay_fallback，iOS 侧随即切回
+// QTGW 中继（P5 要求 3–5 秒内恢复远控）。本端 KeepAlivePeriod=1s 发送
+// ack-eliciting 的 PING，对端必回 ACK，因此即使对端保活间隔仍是 10s，
+// 静止画面下也有持续往返包；3s 空闲窗口可吸收偶发丢包（连续 3 个 PING
+// 未获 ACK 才判死），旧版对端（30s/10s）协商时取较小值 3s，iOS 无需重装。
 func quicConfig() *quic.Config {
 	return &quic.Config{
-		MaxIdleTimeout:        30 * time.Second,
-		KeepAlivePeriod:       10 * time.Second,
+		MaxIdleTimeout:        3 * time.Second,
+		KeepAlivePeriod:       time.Second,
 		MaxIncomingStreams:    MaxIncomingStreams,
 		EnableDatagrams:       true,
 		MaxIncomingUniStreams: -1,
